@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LicenseRef-BindCraft2-SAL AND LicenseRef-AriaxBio-SAL-1.0
 import math
 import jax
+import jax.numpy as jnp
 from typing import Callable, NamedTuple
 from jax import Array
 from bindcraft.campaign_log import hallucination_successful, stage_outcome
@@ -119,9 +120,30 @@ def rotating_stage_filter_round(design_settings: BinderDesignSettings, target_sc
         return passes_design_filters(stage_filters, round_states, rotating_round_predictions(target_schedule, predictions)) is True
     return round_passes_stage_filter if stage_filters else None
 
+def project_conflicting_detarget_gradients(accumulated_gradients: dict[str, list[Array]], accumulated_is_detarget: dict[str, list[bool]]) -> dict[str, list[Array]]:
+    projected: dict[str, list[Array]] = {}
+    for name, grads in accumulated_gradients.items():
+        flags = accumulated_is_detarget.get(name) or [False] * len(grads)
+        on_grads = [g for g, is_det in zip(grads, flags) if not is_det]
+        off_grads = [g for g, is_det in zip(grads, flags) if is_det]
+        if not on_grads or not off_grads:
+            projected[name] = grads
+            continue
+        on_consensus = sum((g.astype(jnp.float32) for g in on_grads[1:]), on_grads[0].astype(jnp.float32))
+        on_norm2 = jnp.sum(on_consensus * on_consensus) + 1e-08
+        adjusted_off = []
+        for g_off in off_grads:
+            g_off_f = g_off.astype(jnp.float32)
+            conflict = jnp.minimum(0.0, jnp.sum(g_off_f * on_consensus))
+            adjusted_off.append((g_off_f - (conflict / on_norm2) * on_consensus).astype(g_off.dtype))
+        projected[name] = on_grads + adjusted_off
+    return projected
+
 def run_gradient_design_stage(protein_states: ProteinStates, design_model: DifferentiableProteinPredictor, losses: dict[str, DesignLoss], sequence_optimizer: SequenceOptimizer, design_schedule: DesignSchedule, record_sequence_update: Callable[[int, StructurePredictions], None] | None=None, select_best_round: bool=True, select_filtered_round: Callable[[ProteinStates, StructurePredictions], bool] | None=None, reference_predictions: StructurePredictions | None=None, first_sequence_update: int=0, refresh_reference_predictions: Callable[[ProteinStates, int, SequenceOptimizer], StructurePredictions | None] | None=None) -> tuple[ProteinStates, StructurePredictions | None]:
     from bindcraft.af import accel
     accumulated_gradients: dict[str, list[Array]] = {}
+    accumulated_is_detarget: dict[str, list[bool]] = {}
+    merged_round_loss = 0.0
     predictions = None
     sequence_updates = first_sequence_update
     best_design_loss, best_protein_states, best_predictions, measured_predictions = (None, protein_states, None, None)
@@ -216,21 +238,31 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         if not math.isfinite(design_loss):
             break
         measured_predictions = predictions
-        if select_best_round and (best_design_loss is None or design_loss < best_design_loss):
+        active_schedule = design_schedule.design_schedules[design_schedule.active_schedule_index] if isinstance(design_schedule, MixedDesignSchedule) else design_schedule
+        merged_update = getattr(active_schedule, 'merged_target_gradients', False)
+        objectives = getattr(active_schedule, 'target_objectives', None) or {}
+        is_detarget_step = bool(active_protein_states) and all(objectives.get(state_name) == 'detarget' for state_name in active_protein_states)
+        if not merged_update and select_best_round and (best_design_loss is None or design_loss < best_design_loss):
             best_design_loss, best_protein_states, best_predictions = (design_loss, protein_states, predictions)
+        if merged_update:
+            merged_round_loss += design_loss
         for name, chain_gradient in chain_gradients.items():
             accumulated_gradients.setdefault(name, []).append(chain_gradient)
-        active_schedule = design_schedule.design_schedules[design_schedule.active_schedule_index] if isinstance(design_schedule, MixedDesignSchedule) else design_schedule
+            accumulated_is_detarget.setdefault(name, []).append(is_detarget_step)
         ready_to_update = design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients)
-        merged_update = getattr(active_schedule, 'merged_target_gradients', False)
         round_predictions = rotating_round_predictions(active_schedule, predictions) if merged_update and ready_to_update else predictions
         if merged_update and ready_to_update:
             measured_predictions = round_predictions
+            if select_best_round and (best_design_loss is None or merged_round_loss < best_design_loss):
+                best_design_loss, best_protein_states, best_predictions = (merged_round_loss, protein_states, round_predictions)
+            merged_round_loss = 0.0
         if select_filtered_round is not None and (ready_to_update or not merged_update) and select_filtered_round(protein_states, round_predictions):
             best_protein_states, best_predictions = (protein_states, round_predictions)
         if ready_to_update:
-            protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
+            update_gradients = project_conflicting_detarget_gradients(accumulated_gradients, accumulated_is_detarget) if merged_update else accumulated_gradients
+            protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, update_gradients))
             accumulated_gradients = {}
+            accumulated_is_detarget = {}
             design_schedule.record_sequence_update()
             sequence_updates += 1
             if record_sequence_update is not None:
@@ -422,7 +454,8 @@ def run_trajectory(design_settings: BinderDesignSettings, design_model: Differen
         trajectory = run_stage_operations(stage.prepare, trajectory)
         design_model.dropout = stage.dropout and settings.get('design_dropout', DEFAULT_SETTINGS['design_dropout'])
         design_schedule = build_design_schedule(design_settings, trajectory.design_target_states, trajectory.losses, stage.sequence_optimizer.iterations, conformation_random_key, target_schedule, stage.name)
-        protein_states, predictions = run_gradient_design_stage(trajectory.protein_states, design_model, sequence_optimizer=stage.sequence_optimizer, design_schedule=design_schedule, record_sequence_update=recorder, select_best_round=len(design_settings.prepared_states) < 2, select_filtered_round=rotating_stage_filter_round(design_settings, target_schedule, trajectory.protein_states, stage.name), **induced_fit_reference_arguments(trajectory.losses, trajectory.binder_alone_reference, design_model, design_settings))
+        select_best_round = len(design_settings.prepared_states) < 2 or (getattr(design_schedule, 'merged_target_gradients', False) and stage.name in ('anneal', 'harden'))
+        protein_states, predictions = run_gradient_design_stage(trajectory.protein_states, design_model, sequence_optimizer=stage.sequence_optimizer, design_schedule=design_schedule, record_sequence_update=recorder, select_best_round=select_best_round, select_filtered_round=rotating_stage_filter_round(design_settings, target_schedule, trajectory.protein_states, stage.name), **induced_fit_reference_arguments(trajectory.losses, trajectory.binder_alone_reference, design_model, design_settings))
         if predictions is None:
             trajectory = trajectory._replace(predictions={}, failed=('no finite round',))
         else:

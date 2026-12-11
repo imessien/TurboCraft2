@@ -973,6 +973,68 @@ class TestMultitargetScheduleAndTrajectory(unittest.TestCase):
 
         self.assertEqual(shadowed_api_names(), ())
 
+    def test_pcgrad_projects_conflicting_detarget_gradients_without_hurting_on_target(self):
+        from bindcraft.trajectory import project_conflicting_detarget_gradients
+
+        g_on_1 = jnp.array([[2.0, 0.0]], dtype=jnp.float32)
+        g_on_2 = jnp.array([[1.0, 0.0]], dtype=jnp.float32)
+        g_off_conflict = jnp.array([[-3.0, 4.0]], dtype=jnp.float32)
+        g_off_aligned = jnp.array([[2.0, 5.0]], dtype=jnp.float32)
+        projected = project_conflicting_detarget_gradients(
+            {"binder": [g_on_1, g_on_2, g_off_conflict, g_off_aligned]},
+            {"binder": [False, False, True, True]},
+        )["binder"]
+        self.assertEqual(len(projected), 4)
+        # Conflicting off-target component along +x is removed; orthogonal +y component is preserved.
+        self.assertAlmostEqual(float(projected[2][0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(projected[2][0, 1]), 4.0, places=5)
+        # Non-conflicting off-target gradient is untouched.
+        self.assertAlmostEqual(float(projected[3][0, 0]), 2.0, places=5)
+        self.assertAlmostEqual(float(projected[3][0, 1]), 5.0, places=5)
+
+    def test_merged_gradient_stage_select_best_round_retains_lowest_merged_loss(self):
+        ds = _make_design_settings(
+            _two_targets(),
+            {
+                "multitarget_merged_gradient_stages": ["harden"],
+                "screen_steps": 1,
+                "refine_steps": 1,
+                "anneal_steps": 1,
+                "harden_steps": 3,
+            },
+        )
+        binder = _make_protein(6, ResidueFlags.DESIGN, seed=5)
+        states = {
+            "TNFR1": {"binder": binder, "target_TNFR1": _make_protein(8, ResidueFlags.TEMPLATE, seed=1)},
+            "p75NTR": {"binder": binder, "target_p75NTR": _make_protein(8, ResidueFlags.TEMPLATE, seed=2)},
+        }
+        sched = build_target_schedule(ds, states, iterations=3, design_stage="harden")
+        opt = OneHotSequenceOptimizer(iterations=3)
+
+        # Round 1: TNFR1=0.3, p75=0.3 (merged loss 1.4)
+        # Round 2: TNFR1=0.7, p75=0.65 (merged loss 0.65 -> BEST)
+        # Round 3: TNFR1=0.1, p75=0.1 (merged loss 1.8)
+        iptm_seq = [0.3, 0.3, 0.7, 0.65, 0.1, 0.1]
+        model = _RecordingDiffModel(
+            {
+                "TNFR1": jnp.ones((6, 20), dtype=jnp.float32),
+                "p75NTR": jnp.ones((6, 20), dtype=jnp.float32),
+            },
+            iptm_fn=lambda _name, call_idx, _seq: iptm_seq[call_idx],
+        )
+        winning_states, winning_preds = run_gradient_design_stage(
+            states, model, {}, opt, sched, select_best_round=True
+        )
+        self.assertEqual(set(winning_preds), {"TNFR1", "p75NTR"})
+        self.assertAlmostEqual(float(winning_preds["TNFR1"].metrics["iptm"]), 0.7, places=4)
+        self.assertAlmostEqual(float(winning_preds["p75NTR"].metrics["iptm"]), 0.65, places=4)
+        # Winning sequence must match round 2's input sequence (recorded at call index 2), not round 3's final step.
+        np.testing.assert_allclose(
+            np.asarray(winning_states["TNFR1"]["binder"].sequence),
+            model.calls[2][1],
+            atol=1e-5,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
