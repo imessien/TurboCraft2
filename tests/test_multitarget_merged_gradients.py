@@ -1035,6 +1035,32 @@ class TestMultitargetScheduleAndTrajectory(unittest.TestCase):
             atol=1e-5,
         )
 
+    def test_coldspot_and_hotspot_filters_only_bind_targets_that_declare_them(self):
+        from bindcraft.filters import design_stage_filters
+
+        settings = load_settings(
+            {
+                "targets": [
+                    {"name": "TNFR1", "target_path": "t1.pdb", "chains": "A", "hotspots": "A49", "coldspots": "A3-42"},
+                    {"name": "p75NTR", "target_path": "t2.pdb", "chains": "A"},
+                ],
+                "binder_lengths": [16, 16],
+                "max_coldspot_contact_final": 0.05,
+                "min_hotspot_contact_final": 0.1,
+            }
+        )
+        ds = build_design_settings(settings)
+        binder = _make_protein(16, ResidueFlags.DESIGN, seed=1)
+        states = {
+            "TNFR1": {"binder": binder, "target_TNFR1": _make_protein(50, ResidueFlags.TEMPLATE, seed=2)},
+            "p75NTR": {"binder": binder, "target_p75NTR": _make_protein(50, ResidueFlags.TEMPLATE, seed=3)},
+        }
+        stage_filters = design_stage_filters(ds, states, "final", campaign_filters=ds.filters)
+        self.assertIn("Coldspot_Contact_Fraction.TNFR1", stage_filters)
+        self.assertNotIn("Coldspot_Contact_Fraction.p75NTR", stage_filters)
+        self.assertIn("Hotspot_Contact_Fraction.TNFR1", stage_filters)
+        self.assertNotIn("Hotspot_Contact_Fraction.p75NTR", stage_filters)
+
 
 if __name__ == "__main__":
     unittest.main()

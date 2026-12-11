@@ -1026,12 +1026,22 @@ def design_stage_filters(design_settings: 'BinderDesignSettings', protein_states
             entry = settings.get('losses', {}).get('plddt_loss', {})
             bound_metric, required_states = bind_state_metric(plddt_metric, {**entry, 'params': resolve_binder_role(plddt_metric, entry.get('params', {}), design_settings.designed_binder_chain), 'prediction_state': target_name})
             stage_filters[state_filter_name('pLDDT', target_name, complex_states)] = DesignFilter(bound_metric, float(settings[f'min_plddt_{stage}']), True, required_states)
+    coldspot_states = {state.name for state in design_settings.prepared_states if state.coldspots}
+    hotspot_states = {state.name for state in design_settings.prepared_states if state.hotspots}
     for name, design_filter in (campaign_filters or {}).items():
         if design_filter.required_states:
             stage_filters[name] = design_filter
             continue
         #a check named for the off-target reads the states the campaign avoids, which is the only place its threshold means anything
-        for target_name in sorted(detarget_states) if name.endswith('_detarget') else target_states:
+        if name.endswith('_detarget'):
+            selected_targets = sorted(detarget_states)
+        elif name == 'Coldspot_Contact_Fraction':
+            selected_targets = [target_name for target_name in target_states if target_name in coldspot_states]
+        elif name in ('Hotspot_Contact_Fraction', 'Off_Epitope_Contact_Fraction', 'Epitope_Residues_Contacted'):
+            selected_targets = [target_name for target_name in target_states if target_name in hotspot_states]
+        else:
+            selected_targets = target_states
+        for target_name in selected_targets:
             bound_metric, required_states = bind_state_metric(design_filter.function, {'prediction_state': target_name})
             stage_filters.setdefault(state_filter_name(name, target_name, complex_states, bool(required_states)), design_filter._replace(function=bound_metric, required_states=required_states))
     return stage_filters
