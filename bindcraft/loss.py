@@ -106,7 +106,7 @@ def build_losses(settings: dict, seed: int=0) -> dict[str, DesignLoss]:
     for name, loss_function in REGISTERED_LOSSES.items():
         weight = resolve_loss_weight(settings.get(f'weights_{name}'), seed)
         if name == 'binder_intra_coldspot' and folded_back:
-            weight = -weight
+            loss_function = REGISTERED_LOSSES['binder_intra_hotspot']
         if weight:
             bound_loss, required_states = bind_state_metric(loss_function, settings.get('losses', {}).get(name, {}))
             losses[name] = DesignLoss(bound_loss, weight, required_states)
@@ -316,7 +316,7 @@ def sequence_entropy_loss(protein_states: ProteinStates, predictions: StructureP
     logits = jnp.concatenate([protein_complex[name].sequence for name in binder_chains]).astype(jnp.float32)
     return _masked_mean(-(jax.nn.softmax(logits) * jax.nn.log_softmax(logits)).sum(-1), jnp.concatenate([has_residue_flag(protein_complex[name].flags, ResidueFlags.DESIGN) for name in binder_chains]))
 
-DISTOGRAM_DEPENDENT_LOSSES = ('distogram_cce', 'binder_coldspot', 'binder_intra_hotspot', 'binder_intra_coldspot', 'coldspot_repel', 'interface_contacts', 'non_contact', 'binder_contacts', 'binder_helicity', 'non_helical', 'multidomain')
+DISTOGRAM_DEPENDENT_LOSSES = ('distogram_cce', 'binder_coldspot', 'binder_intra_hotspot', 'binder_intra_coldspot', 'coldspot_repel', 'interface_contacts', 'non_contact', 'binder_contacts', 'binder_helicity', 'non_helical', 'multidomain', 'disulfide_pair')
 
 def chain_pair_pae_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str, aligned_chains: tuple[str, ...] | None, reference_chains: tuple[str, ...] | None) -> Array:
     prediction_state = resolve_prediction_state(predictions, prediction_state)
@@ -541,11 +541,11 @@ def pseudo_beta_coordinates(protein: Protein) -> tuple[Array, Array]:
     return jnp.where(beta_mask[:, None] > 0, beta_coordinates, alpha_coordinates), jnp.where(beta_mask > 0, beta_mask, alpha_mask)
 
 def nonbinding_residue_repulsion_loss(distogram: Array, residue_mask: Array, partner_residue_mask: Array, cutoff: float, contacts_per_residue: int, eligible_pair_mask: Array | None=None) -> Array:
-    pair_loss = distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) < cutoff, False)
+    pair_loss = distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) >= cutoff, True)
     contact_pair_mask = residue_mask[:, None] & partner_residue_mask[None, :]
     contact_pair_mask = contact_pair_mask if eligible_pair_mask is None else contact_pair_mask & eligible_pair_mask
-    contact_loss = mean_selected_contact_loss(pair_loss, contacts_per_residue, float('inf'), residue_mask, contact_pair_mask)
-    return jnp.where(contact_pair_mask.any(), -contact_loss, 0.0)
+    repulsion = -mean_selected_contact_loss(-pair_loss, contacts_per_residue, float('inf'), residue_mask, contact_pair_mask)
+    return jnp.where(contact_pair_mask.any(), repulsion, 0.0)
 
 @loss('distogram_cce', target_weighting='every_target')
 def distogram_cce_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', chain: str='target') -> Array:
@@ -605,7 +605,15 @@ def binder_intra_coldspot_loss(protein_states: ProteinStates, predictions: Struc
 
 @loss('binder_intra_hotspot')
 def binder_intra_hotspot_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder', cutoff: float=8.0, contacts_per_residue: int=1, sequence_separation: int=20) -> Array:
-    return -binder_intra_contact(protein_states, predictions, prediction_state, binder, cutoff, contacts_per_residue, sequence_separation)
+    prediction_state = resolve_prediction_state(predictions, prediction_state)
+    protein_complex = protein_states[prediction_state]
+    distogram = predictions[prediction_state].metrics['distogram']
+    residue_count = distogram.shape[0]
+    framework_mask = binder_framework_mask(protein_complex, binder, residue_count)
+    paratope_mask = binder_binding_mask(protein_complex, binder, residue_count)
+    contact_pair_mask = framework_mask[:, None] & paratope_mask[None, :] & binder_distant_pair_mask(protein_complex, binder, residue_count, sequence_separation)
+    pair_loss = distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) < cutoff, False)
+    return jnp.where(contact_pair_mask.any(), mean_selected_contact_loss(pair_loss, contacts_per_residue, float('inf'), framework_mask, contact_pair_mask), 0.0)
 
 @loss('coldspot_repel', target_weighting='every_target')
 def coldspot_repel_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', binder: str='binder', target: str='target', cutoff: float=8.0, contacts_per_residue: int=1) -> Array:
@@ -664,10 +672,10 @@ def non_contact_loss(protein_states: ProteinStates, predictions: StructurePredic
     prediction_state = resolve_prediction_state(predictions, prediction_state)
     target = resolve_target_chain(protein_states[prediction_state], target, prediction_state)
     chain_slices = chain_residue_slices(protein_states[prediction_state])
-    distogram = predictions[prediction_state].metrics['distogram'][chain_slices[target], chain_slices[binder]]
-    pair_loss = distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) >= cutoff, False)
-    target_mask, binder_mask = real_residue_mask(protein_states[prediction_state][target].flags), real_residue_mask(protein_states[prediction_state][binder].flags)
-    return -_masked_mean(best_contact_mean(-pair_loss, contacts_per_residue, target_mask[:, None] & binder_mask[None, :]), target_mask)
+    distogram = predictions[prediction_state].metrics['distogram'][chain_slices[binder], chain_slices[target]]
+    pair_loss = distogram_pair_loss(distogram, distogram_bin_distances(distogram.shape[-1]) >= cutoff, True)
+    binder_mask, target_mask = real_residue_mask(protein_states[prediction_state][binder].flags), real_residue_mask(protein_states[prediction_state][target].flags)
+    return -_masked_mean(best_contact_mean(-pair_loss, contacts_per_residue, binder_mask[:, None] & target_mask[None, :]), binder_mask)
 
 @loss('binder_contacts')
 def binder_contacts_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='binder_alone', chain: str='binder', cutoff: float=14.0, contacts_per_residue: int=2, contact_residue_count: int | float=float('inf'), sequence_separation: int | None=9, per_protomer: bool=False) -> Array:
@@ -747,6 +755,19 @@ def c_terminus_away_loss(protein_states: ProteinStates, predictions: StructurePr
 def mutual_pair_choice(affinity: Array, temperature: float) -> Array:
     chosen = jax.nn.softmax(affinity / temperature, axis=-1)
     return chosen * chosen.T
+
+@loss('disulfide_pair')
+def disulfide_pair_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', chain: str='binder', pairs: tuple[tuple[int, int], ...]=(), min_distance: float=3.0, max_distance: float=5.5) -> Array:
+    if not pairs:
+        return jnp.asarray(0.0)
+    prediction_state = resolve_prediction_state(predictions, prediction_state)
+    protein_complex = protein_states[prediction_state]
+    chain_slice = chain_residue_slices(protein_complex)[chain]
+    distogram = predictions[prediction_state].metrics['distogram'][chain_slice, chain_slice]
+    bins = distogram_bin_distances(distogram.shape[-1])
+    selected = (bins >= min_distance) & (bins <= max_distance)
+    pair_losses = [distogram_pair_loss(distogram[first - 1, second - 1], selected, True) for first, second in pairs]
+    return sum(pair_losses, jnp.asarray(0.0)) / len(pair_losses)
 
 @loss('disulfide')
 def disulfide_loss(protein_states: ProteinStates, predictions: StructurePredictions, prediction_state: str='complex', chain: str='binder', distance: float=3.8, sigma: float=1.5, sequence_separation: int=3, temperature: float=0.1) -> Array:

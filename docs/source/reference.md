@@ -142,8 +142,9 @@ Replace `<stage>` with any of the six stage names above. Presets can change stag
 | `enough_passing_sequences` | 3 | Stop drawing after this many candidates pass; raise to evaluate more alternatives. |
 | `kept_sequences` | 1 | Retain the best passing candidates by `i_pDAE`. |
 | `redesign_interface` | false | Allow ProteinMPNN to change interface residues instead of holding the designed interface fixed. |
-| `mpnn_model` | `v_48_020` | Select the checkpoint filename stem in the chosen weight family. |
-| `mpnn_variant` | `negative` | Surface-charge preference: `neutral`, `negative` or `positive`. |
+| `mpnn_model` | `v_48_020` | Select the checkpoint filename stem in the chosen weight family (`ligandmpnn_v_32_010_25` default when `mpnn_variant` is `ligand`). |
+| `mpnn_variant` | `negative` | Redesign model family: ProteinMPNN surface-charge preference (`neutral`, `negative`, `positive`) or sidechain-aware `ligand` (LigandMPNN). |
+| `ligandmpnn_checkpoint`, `ligandmpnn_dir`, `ligandmpnn_python` | Auto-discovered | Optional paths to the LigandMPNN `.pt` checkpoint, source directory (`model_utils.py`), and PyTorch Python executable when `mpnn_variant` is `ligand`. |
 | `mpnn_fix_linker` | true | Preserve linker residues identified by a multidomain design during redesign. |
 | `domain_linker_fix_cut` | 0.5 | Membership threshold used to decide which linker residues are held. |
 
@@ -183,8 +184,12 @@ Detargeting only checks the off-targets supplied. Use `targets[].objective: "det
 | `multitarget_filter_models` | 1 | Models used for the final multitarget stage prediction. |
 | `multitarget_rounds_per_target` | Unset | List stages, e.g. `["screen","refine"]`, whose update budget should apply to each target. |
 | `multitarget_merged_gradients` | true | Combine gradients from the prepared targets before updating the shared sequence in the stages listed by `multitarget_merged_gradient_stages`. |
-| `multitarget_merged_gradient_stages` | `["screen", "refine", "anneal"]` | Gradient stages that accumulate and merge gradients across all prepared targets before each sequence update (`screen`, `refine`, `anneal`, `harden`). |
-| `multitarget_merged_gradient_budget` | `sequence_updates` | Keep configured sequence updates in merged-gradient stages even though each costs one prediction per target; `model_calls` divides those updates to conserve prediction calls. |
+| `multitarget_merged_gradient_stages` | `["screen", "refine", "anneal"]` | Gradient stages that accumulate and merge gradients across all active targets before each sequence update (`screen`, `refine`, `anneal`, `harden`). |
+| `multitarget_detarget_stages` | Unset (all stages) | Optional list of gradient stages (`screen`, `refine`, `anneal`, `harden`) in which `detarget` states participate; omit `screen` (e.g. `["refine", "anneal", "harden"]`) for 2-phase on-target warmup before off-target repulsion. |
+| `multitarget_merged_gradient_budget` | `sequence_updates` | Keep configured sequence updates in merged-gradient stages even though each costs one prediction per active target; `model_calls` divides those updates to conserve prediction calls. |
+| `binder_fixed_residues` | Unset | Map 1-based binder positions to fixed 1-letter amino acids (e.g. `{"2": "C", "14": "C"}`); held constant across gradient optimization and ProteinMPNN redesign. |
+| `binder_position_omits` | Unset | Map 1-based binder positions to omitted 1-letter amino acids (e.g. `{"1": "P"}`). |
+| `binder_disulfide_pairs` | Unset | Explicit 1-based binder residue pairs (e.g. `[[2, 14]]`) enforced via the `disulfide_pair` distogram loss (`3.0–5.5 Å` `CB-CB`). |
 | `multitarget_tied_redesign` | true | Redesign against all targets together. False rotates candidates between target structures. |
 
 ### Conformational design

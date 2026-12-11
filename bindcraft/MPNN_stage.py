@@ -13,7 +13,7 @@ from bindcraft.protein import StructurePrediction, StructurePredictions, Protein
 from bindcraft.campaign_log import candidate_outcome, redesigns_kept, exhausted_redesign_window
 from bindcraft.campaign_output import CampaignProgress, RANKING_METRIC, REFOLD_STAGE, accepted_state_suffixes, append_campaign_metrics, ranking_value, redesigned_sequence, stage_folder, structure_metadata, target_ordered_row, timing_stamp, weighted_target_order
 from bindcraft.protein_preparation import frame_holding_target, receptor_chain_layouts, states_holding_the_frame
-from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS
+from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS, resolve_binder_fixed_residues
 
 _NOT_DESIGN = int(~ResidueFlags.DESIGN)
 
@@ -68,6 +68,10 @@ def imposed_residues(settings: dict, protein_complex: dict[str, Protein], binder
 
     if settings.get('weights_disulfide'): #disulfide staple case: hold the pair Binder_Disulfides counts
         held = held | jnp.asarray(paired_cysteine_mask(protein_complex, binder, chain, float(settings.get('disulfide_distance', 3.8)), sequence_separation=int(settings.get('disulfide_sequence_separation', 3))))
+
+    for pos in resolve_binder_fixed_residues(settings):
+        if 1 <= pos <= len(protein_complex[chain]):
+            held = held.at[pos - 1].set(True)
 
     if report:
         print(f'ProteinMPNN: holding {int(held.sum())} of {len(protein_complex[chain])} residue(s) of chain {chain}', flush=True)

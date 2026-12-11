@@ -10,7 +10,7 @@ from bindcraft.model_weights import MPNN_WEIGHT_VARIANTS, mpnn_variant_directory
 from bindcraft.af2 import DEFAULT_LENGTH_BUCKET, padded_prediction_complex
 from bindcraft.mpnn.modules import ProteinMPNN
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
-from bindcraft.protein import AMINO_ACIDS, ATOM_NAMES, StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom
+from bindcraft.protein import AMINO_ACIDS, ATOM_NAMES, StructurePrediction, StructurePredictions, Protein, ResidueFlags, ProteinStates, has_residue_flag, has_resolved_atom, is_binder_chain
 
 _PROTEIN_ALPHABET = AMINO_ACIDS + 'X'
 _MPNN_ALPHABET = 'ACDEFGHIKLMNPQRSTVWYX'
@@ -65,7 +65,7 @@ def read_mpnn_checkpoint(path: str) -> tuple[dict[str, dict[str, np.ndarray]], i
 
 
 class ProteinMPNNSequenceModel(ProteinPredictor):
-    def __init__(self, data_dir: str, model_name: str='v_48_020', temperature: float=0.1, key: Array | None=None, max_cache_size: int=8, variant: str='neutral', omitted_amino_acids: str='', amino_acid_bias: dict[str, float] | None=None, multi_chain_binders: tuple[tuple[str, ...], ...]=(), length_bucket_size: int=DEFAULT_LENGTH_BUCKET, target_pad_length: int=0):
+    def __init__(self, data_dir: str, model_name: str='v_48_020', temperature: float=0.1, key: Array | None=None, max_cache_size: int=8, variant: str='neutral', omitted_amino_acids: str='', amino_acid_bias: dict[str, float] | None=None, position_omits: dict[int, str] | None=None, multi_chain_binders: tuple[tuple[str, ...], ...]=(), length_bucket_size: int=DEFAULT_LENGTH_BUCKET, target_pad_length: int=0):
         self.model_name = model_name
         self.variant = variant
         self.length_bucket_size = length_bucket_size
@@ -74,6 +74,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         self.temperature = temperature
         self.key = jax.random.PRNGKey(0) if key is None else key
         amino_acid_bias = amino_acid_bias or {}
+        self.position_omits = {int(pos): str(aas) for pos, aas in (position_omits or {}).items()}
         self.redesigned_amino_acid_bias = jnp.asarray([OMITTED_AMINO_ACID_LOGIT if amino_acid in omitted_amino_acids else amino_acid_bias.get(amino_acid, 0.0) for amino_acid in AMINO_ACIDS], dtype=jnp.float32)
         path = os.path.join(mpnn_variant_directory(data_dir, variant), f'{model_name}.npz')
         if not os.path.exists(path):
@@ -86,15 +87,30 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         self.mpnn_sampler = hk.transform(sample_backbone_sequence)
         self.prediction_compile_cache = CompiledModelCache(max_cache_size)
 
+    def _per_residue_amino_acid_bias(self, chain_names: tuple[str, ...], chain_lengths: tuple[int, ...], true_lengths: tuple[int, ...]) -> Array:
+        total_length = sum(chain_lengths)
+        bias = np.broadcast_to(np.asarray(self.redesigned_amino_acid_bias, dtype=np.float32), (total_length, len(AMINO_ACIDS))).copy()
+        if self.position_omits:
+            offset = 0
+            for name, chain_length, true_length in zip(chain_names, chain_lengths, true_lengths):
+                if is_binder_chain(name.split('.', 1)[0]):
+                    for pos, omitted_aas in self.position_omits.items():
+                        if 1 <= pos <= true_length:
+                            for amino_acid in omitted_aas:
+                                if amino_acid in AMINO_ACIDS:
+                                    bias[offset + pos - 1, AMINO_ACIDS.index(amino_acid)] = OMITTED_AMINO_ACID_LOGIT
+                offset += chain_length
+        return jnp.asarray(bias, dtype=jnp.float32)
+
     def _compiled_complex_prediction(self, chain_lengths: tuple[int, ...], tied_residue_groups: tuple=()) -> Callable:
         cache_key = chain_lengths, tied_residue_groups
         compiled_sequence_prediction = self.prediction_compile_cache.get(cache_key)
         if compiled_sequence_prediction is None:
             chain_indices = residue_chain_ids(chain_lengths)
             grouped_residues = jnp.asarray(tied_residue_groups, dtype=jnp.int32) if tied_residue_groups else None
-            def predict_mpnn_sequence(model_parameters: Array, key: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array):
+            def predict_mpnn_sequence(model_parameters: Array, key: Array, atoms: Array, atom_mask: Array, residue_index: Array, sequence: Array, fixed_residue_mask: Array, temperature: Array, redesigned_bias: Array):
                 resolved_ca_mask = has_resolved_atom(atom_mask, 'CA').astype(jnp.float32)
-                mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, self.redesigned_amino_acid_bias)
+                mpnn_inputs = proteinmpnn_input_features(atoms, resolved_ca_mask, residue_index, chain_indices, fixed_residue_mask, sequence, temperature, key, grouped_residues, redesigned_bias)
                 mpnn_prediction = self.mpnn_sampler.apply(model_parameters, key, mpnn_inputs)
                 sampled_amino_acids = sequence_from_mpnn_alphabet(mpnn_prediction['S'])[..., :20].argmax(-1)
                 amino_acid_log_probabilities = jax.nn.log_softmax(sequence_from_mpnn_alphabet(mpnn_prediction['logits']), axis=-1)[..., :20]
@@ -107,7 +123,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
                 sequence_recovery = (recovered_residue_mask * resolved_ca_mask).sum() / (resolved_ca_mask.sum() + 1e-08)
                 updated_sequence = jax.nn.one_hot(selected_amino_acids, 20).astype(jnp.float16)
                 return updated_sequence, sequence_negative_log_likelihood, sequence_recovery
-            compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None)))
+            compiled_sequence_prediction = jax.jit(jax.vmap(predict_mpnn_sequence, in_axes=(None, 0, None, None, None, None, None, None, None)))
             self.prediction_compile_cache.set(cache_key, compiled_sequence_prediction)
         return compiled_sequence_prediction
 
@@ -143,6 +159,7 @@ class ProteinMPNNSequenceModel(ProteinPredictor):
         fixed_residue_mask = jnp.logical_not(has_residue_flag(flags, ResidueFlags.DESIGN))
         self.key, *sampling_random_keys = jax.random.split(self.key, candidate_count + 1)
         compiled_sequence_prediction = self._compiled_complex_prediction(chain_lengths, tied_residue_groups or tied_chain_residue_groups(chain_names, chain_lengths, chain_groups or self.multi_chain_binders))
-        updated_sequence, sequence_negative_log_likelihood, sequence_recovery = compiled_sequence_prediction(self.model_parameters, jnp.stack(sampling_random_keys), atoms, atom_mask, residue_index, sequence, fixed_residue_mask, jnp.asarray(self.temperature))
+        redesigned_bias = self._per_residue_amino_acid_bias(chain_names, chain_lengths, true_lengths)
+        updated_sequence, sequence_negative_log_likelihood, sequence_recovery = compiled_sequence_prediction(self.model_parameters, jnp.stack(sampling_random_keys), atoms, atom_mask, residue_index, sequence, fixed_residue_mask, jnp.asarray(self.temperature), redesigned_bias)
         redesigned_chain_arrays = [split_residue_arrays_by_chain(chain_names, chain_lengths, sequence=updated_sequence[candidate_index]) for candidate_index in range(candidate_count)]
         return [StructurePrediction(protein_complex={name: protein_complex[name].replace(sequence=candidate[name]['sequence'][:true_length]) for name, true_length in zip(chain_names, true_lengths)}, metrics={'score': sequence_negative_log_likelihood[candidate_index], 'seqid': sequence_recovery[candidate_index]}) for candidate_index, candidate in enumerate(redesigned_chain_arrays)]

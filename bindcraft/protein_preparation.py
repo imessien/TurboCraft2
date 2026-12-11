@@ -10,7 +10,7 @@ from bindcraft.af2 import campaign_length_bucket, padded_prediction_length
 from bindcraft.design_identity import target_conformation_fingerprint
 from bindcraft.loss import DesignLoss, build_design_losses, induced_fit_binder_alone_losses, induced_fit_hinge_names, sampled_loss_weights
 from bindcraft.sequence_optimization import OMITTED_AMINO_ACID_LOGIT
-from bindcraft.settings import BinderDesignSettings, build_design_settings, resolve_validation_crop_flank, DEFAULT_IDR_CROP_LENGTHS, is_fasta
+from bindcraft.settings import BinderDesignSettings, build_design_settings, resolve_binder_fixed_residues, resolve_binder_position_omits, resolve_validation_crop_flank, DEFAULT_IDR_CROP_LENGTHS, is_fasta
 
 RECEPTOR_CHAIN_BREAK_GAP = 49
 
@@ -141,16 +141,32 @@ def prepare_binder_chains(design_settings: BinderDesignSettings, key: Array) -> 
         if binder_length < 1:
             raise ValueError('Binder length must be positive')
         binder = {chain_name: Protein.empty(binder_length, binder_random_key) for chain_name in design_settings.binder_chains}
+    fixed_residues = resolve_binder_fixed_residues(design_settings.settings)
+    position_omits = resolve_binder_position_omits(design_settings.settings)
     for chain_name, protein in binder.items():
         #an omitted residue is written into the logits because omitted_amino_acid_mask reads them back out of it;
         #aa_bias is not, it is a standing prior the design model applies every round rather than a head start the
         #first rounds spend, so one propensity means one thing however many rounds follow it
+        flags = protein.flags
         omitted_sequence = protein.sequence
+        for pos, amino_acid in fixed_residues.items():
+            if pos > len(protein):
+                raise ValueError(f'binder_fixed_residues position {pos} exceeds binder length {len(protein)}')
+            one_hot = jax.nn.one_hot(AMINO_ACIDS.index(amino_acid), len(AMINO_ACIDS), dtype=omitted_sequence.dtype)
+            omitted_sequence = omitted_sequence.at[pos - 1].set(one_hot)
+            flags = flags.at[pos - 1].set(flags[pos - 1] & ~int(ResidueFlags.DESIGN))
+        designed_mask = has_residue_flag(flags, ResidueFlags.DESIGN)
+        masked_sequence = omitted_sequence
         for amino_acid in design_settings.binder.omitted_amino_acids:
-            omitted_sequence = omitted_sequence.at[:, AMINO_ACIDS.index(amino_acid)].set(OMITTED_AMINO_ACID_LOGIT)
-        #designed residues only, to hold a fold conditioning scaffold's framework
-        sequence = jnp.where(has_residue_flag(protein.flags, ResidueFlags.DESIGN)[:, None], omitted_sequence, protein.sequence)
-        binder[chain_name] = protein.replace(sequence=sequence, flags=protein.flags | int(ResidueFlags.CYCLIC) if design_settings.settings.get('cyclize_peptide') else protein.flags)
+            masked_sequence = masked_sequence.at[:, AMINO_ACIDS.index(amino_acid)].set(OMITTED_AMINO_ACID_LOGIT)
+        for pos, omitted_aas in position_omits.items():
+            if pos > len(protein):
+                raise ValueError(f'binder_position_omits position {pos} exceeds binder length {len(protein)}')
+            for amino_acid in omitted_aas:
+                masked_sequence = masked_sequence.at[pos - 1, AMINO_ACIDS.index(amino_acid)].set(OMITTED_AMINO_ACID_LOGIT)
+        #designed residues only, to hold a fold conditioning scaffold's framework and pinned binder residues
+        sequence = jnp.where(designed_mask[:, None], masked_sequence, omitted_sequence)
+        binder[chain_name] = protein.replace(sequence=sequence, flags=flags | int(ResidueFlags.CYCLIC) if design_settings.settings.get('cyclize_peptide') else flags)
     return binder
 
 def design_residue_count(settings: dict) -> int:

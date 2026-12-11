@@ -9,8 +9,8 @@ from bindcraft.design_workers import running_as_design_worker
 from bindcraft.loss import build_losses, induced_fit_hinge_names
 from bindcraft.protein import ResidueFlags, listed_offending_residues, partly_trimmed_residues, scaffold_edit_flags
 from bindcraft.protein_preparation import prepare_binder_chains, prepare_targets
-from bindcraft.model_weights import alphafold_parameter_file, mpnn_variant_directory
-from bindcraft.settings import DESIGN_STAGE_NAMES, DEFAULT_VALIDATION_MODEL_COUNT, BinderDesignSettings, PredictionModelSelection, build_design_settings, conflicting_campaign_features, detarget_state_names, incompatible_modality_names, is_fasta, merged_gradient_sequence_updates, merged_gradient_targets, named_prediction_models, select_design_and_validation_models, validates_on_multimer
+from bindcraft.model_weights import alphafold_parameter_file, is_ligandmpnn_variant, mpnn_variant_directory, resolve_ligandmpnn_checkpoint, resolve_ligandmpnn_dir, resolve_ligandmpnn_model_name, resolve_ligandmpnn_python
+from bindcraft.settings import DESIGN_STAGE_NAMES, DEFAULT_VALIDATION_MODEL_COUNT, BinderDesignSettings, PredictionModelSelection, build_design_settings, conflicting_campaign_features, detarget_state_names, incompatible_modality_names, is_fasta, merged_gradient_sequence_updates, merged_gradient_targets, named_prediction_models, select_design_and_validation_models, stage_active_state_count, validates_on_multimer
 
 CAMPAIGN_OUTPUT_NAMES = (*DESIGN_STAGES, '.campaign_state.json', 'trajectories.csv', 'candidates.csv', 'accepted.csv', 'trajectories', 'accepted')
 
@@ -18,7 +18,9 @@ class CampaignPreflightError(ValueError):
     pass
 
 def campaign_redesigns_sequences(settings: dict, mpnn_weights: str | None) -> bool:
-    return bool(mpnn_weights) and (not settings.get('trajectory_only'))
+    if settings.get('trajectory_only'):
+        return False
+    return bool(mpnn_weights) or is_ligandmpnn_variant(settings.get('mpnn_variant'))
 
 def campaign_prediction_models(settings: dict) -> PredictionModelSelection:
     return select_design_and_validation_models(settings, MULTIMER_POOL, MONOMER_POOL)
@@ -39,7 +41,14 @@ def campaign_parameter_files(settings: dict, af2_weights: str | None, mpnn_weigh
     return {model_name: alphafold_parameter_file(af2_weights, model_name) if af2_weights else None for model_name in required_models}
 
 def campaign_redesign_checkpoint(settings: dict, mpnn_weights: str | None) -> str | None:
-    return os.path.join(mpnn_variant_directory(mpnn_weights, settings.get('mpnn_variant', 'negative')), f"{settings.get('mpnn_model', 'v_48_020')}.npz") if campaign_redesigns_sequences(settings, mpnn_weights) else None
+    if not campaign_redesigns_sequences(settings, mpnn_weights):
+        return None
+    if is_ligandmpnn_variant(settings.get('mpnn_variant')):
+        checkpoint = resolve_ligandmpnn_checkpoint(settings)
+        if not checkpoint:
+            raise ValueError('LigandMPNN checkpoint could not be resolved; set ligandmpnn_checkpoint or BINDCRAFT_LIGANDMPNN_CKPT')
+        return checkpoint
+    return os.path.join(mpnn_variant_directory(mpnn_weights, settings.get('mpnn_variant', 'negative')), f"{settings.get('mpnn_model', 'v_48_020')}.npz")
 
 def campaign_checkpoints(settings: dict, af2_weights: str | None, mpnn_weights: str | None) -> tuple[str, ...]:
     resolved_paths = (*campaign_parameter_files(settings, af2_weights, mpnn_weights).values(), campaign_redesign_checkpoint(settings, mpnn_weights))
@@ -100,7 +109,7 @@ def paratope_declaration_problems(design_settings: BinderDesignSettings) -> list
 
 def target_rotation_problems(design_settings: BinderDesignSettings) -> list[str]:
     target_names = [state.name for state in design_settings.prepared_states]
-    starved_stages = [f'{design_stage}_steps {stage_rounds}' for design_stage, stage_rounds in merged_gradient_sequence_updates(design_settings).items() if merged_gradient_targets(design_settings, design_stage) < 2 and 0 < stage_rounds < len(target_names)]
+    starved_stages = [f'{design_stage}_steps {stage_rounds}' for design_stage, stage_rounds in merged_gradient_sequence_updates(design_settings).items() if merged_gradient_targets(design_settings, design_stage) < 2 and 0 < stage_rounds < stage_active_state_count(design_settings, design_stage)]
     return [f"a design stage has fewer rounds than the {len(target_names)} targets its filter scores ({', '.join(target_names)}), so the rotation cannot reach them all: {', '.join(starved_stages)}"] if starved_stages else []
 
 def induced_fit_problems(design_settings: BinderDesignSettings) -> list[str]:
@@ -157,6 +166,18 @@ def checkpoint_problems(settings: dict, selected_models, af2_weights: str | None
     if settings.get('trajectory_only'):
         if not settings.get('max_trajectories'):
             problems.append('trajectory_only needs max_trajectories: no design is ever accepted, so number_of_final_designs cannot stop the campaign')
+    elif is_ligandmpnn_variant(settings.get('mpnn_variant')):
+        if not resolve_ligandmpnn_dir(settings.get('ligandmpnn_dir')):
+            problems.append('LigandMPNN source directory not found: set ligandmpnn_dir or BINDCRAFT_LIGANDMPNN_DIR to a directory containing model_utils.py')
+        if not resolve_ligandmpnn_python(settings.get('ligandmpnn_python')):
+            problems.append('PyTorch Python executable for LigandMPNN not found: set ligandmpnn_python or BINDCRAFT_LIGANDMPNN_PYTHON')
+        try:
+            redesign_checkpoint = campaign_redesign_checkpoint(settings, mpnn_weights)
+        except ValueError as error:
+            problems.append(str(error))
+        else:
+            if not redesign_checkpoint or not os.path.isfile(redesign_checkpoint):
+                problems.append(f'no LigandMPNN checkpoint at {redesign_checkpoint}')
     elif not mpnn_weights:
         problems.append('ProteinMPNN weights are not configured: they ship with the package, so BINDCRAFT_MPNN_WEIGHTS names a directory this installation does not hold. Unset it, or set "trajectory_only": true to run gradient trajectories without sequence redesign, which accepts no design')
     else:
@@ -214,7 +235,10 @@ def preflight_campaign(settings: dict, project_folder: str, af2_weights: str | N
     if problems:
         raise CampaignPreflightError('\n'.join(problems))
     redesigns_sequences = campaign_redesigns_sequences(settings, mpnn_weights)
-    redesign_plan = f"{settings.get('mpnn_variant', 'negative')}/{settings.get('mpnn_model', 'v_48_020')}" if redesigns_sequences else 'trajectory-only'
+    if redesigns_sequences and is_ligandmpnn_variant(settings.get('mpnn_variant')):
+        redesign_plan = f"ligand/{resolve_ligandmpnn_model_name(settings)}"
+    else:
+        redesign_plan = f"{settings.get('mpnn_variant', 'negative')}/{settings.get('mpnn_model', 'v_48_020')}" if redesigns_sequences else 'trajectory-only'
     if running_as_design_worker():
         return campaign_checkpoints(settings, af2_weights, mpnn_weights)
     trimmed_inputs = partly_trimmed_input_residues(design_settings)

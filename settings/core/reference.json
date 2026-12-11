@@ -13,8 +13,11 @@
     "betasheet_reopt_recycles": null,
     "betasheet_reopt_trigger": 0.15,
     "binder_chain": null,
+    "binder_disulfide_pairs": null,
+    "binder_fixed_residues": null,
     "binder_lengths": null,
     "binder_name": null,
+    "binder_position_omits": null,
     "binder_scaffold": null,
     "binder_shapes": null,
     "campaign_name": null,
@@ -108,6 +111,9 @@
     "large_complex": null,
     "large_complex_initialization": false,
     "length_bucket_size": null,
+    "ligandmpnn_checkpoint": null,
+    "ligandmpnn_dir": null,
+    "ligandmpnn_python": null,
     "losses": {
       "plddt_loss": {
         "params": {
@@ -213,6 +219,7 @@
     "mpnn_variant": "negative",
     "multitarget_best_round": null,
     "multitarget_cumulative_filter": null,
+    "multitarget_detarget_stages": null,
     "multitarget_filter_models": null,
     "multitarget_merged_gradient_budget": null,
     "multitarget_merged_gradient_stages": null,
@@ -283,6 +290,7 @@
     "weights_compactness": 0.5,
     "weights_distogram_cce": null,
     "weights_disulfide": null,
+    "weights_disulfide_pair": null,
     "weights_experimentally_resolved": null,
     "weights_exposed_loops": null,
     "weights_exposed_termini": null,

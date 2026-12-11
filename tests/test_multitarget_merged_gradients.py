@@ -13,10 +13,19 @@ import jax.numpy as jnp
 import numpy as np
 
 from bindcraft import selfcheck
-from bindcraft.loss import DesignLoss
+from bindcraft.MPNN_stage import imposed_residues
+from bindcraft.loss import (
+    DesignLoss,
+    coldspot_repel_loss,
+    disulfide_pair_loss,
+    distogram_bin_distances,
+    non_contact_loss,
+)
 from bindcraft.preflight import CampaignPreflightError, preflight_campaign, target_rotation_problems
-from bindcraft.protein import ATOM_INDEX, Protein, ResidueFlags, StructurePrediction
+from bindcraft.protein import AMINO_ACIDS, ATOM_INDEX, Protein, ResidueFlags, StructurePrediction
+from bindcraft.protein_preparation import prepare_binder_chains
 from bindcraft.sequence_optimization import (
+    OMITTED_AMINO_ACID_LOGIT,
     LogitSequenceOptimizer,
     OneHotSequenceOptimizer,
     SequenceAnnealingOptimizer,
@@ -32,7 +41,13 @@ from bindcraft.settings import (
     merged_gradient_sequence_updates,
     merged_gradient_stages,
     merged_gradient_targets,
+    resolve_binder_disulfide_pairs,
+    resolve_binder_fixed_residues,
+    resolve_binder_position_omits,
+    resolve_detarget_stages,
     resolve_merged_gradient_stages,
+    stage_active_state_count,
+    stage_includes_detargets,
 )
 from bindcraft.target_schedule import (
     FIXED_CADENCE,
@@ -619,6 +634,344 @@ class TestMultitargetScheduleAndTrajectory(unittest.TestCase):
         self.assertEqual(stage_calls["anneal"], ["TNFR1", "p75NTR", "TNFR1", "p75NTR"])
         # harden: non-merged by default -> 2 single-target calls starting on TNFR1, then rotating to p75NTR (iptm=0.6 > 0.5).
         self.assertEqual(stage_calls["harden"], ["TNFR1", "p75NTR"])
+
+    def test_bounded_coldspot_repel_and_non_contact_and_disulfide_pair_losses(self):
+        n_bins = 64
+        bins = distogram_bin_distances(n_bins)
+        far_logits = jnp.where(bins >= 18.0, 10.0, -10.0)
+        near_logits = jnp.where((bins >= 3.5) & (bins <= 5.0), 10.0, -10.0)
+
+        binder = _make_protein(16, ResidueFlags.DESIGN, seed=1)
+        target_flags = jnp.full((20,), int(ResidueFlags.TEMPLATE), dtype=jnp.uint8).at[0:5].set(
+            int(ResidueFlags.TEMPLATE | ResidueFlags.COLDSPOT)
+        )
+        target_small = _make_protein(20, ResidueFlags.TEMPLATE, seed=2).replace(flags=target_flags)
+        target_large = _make_protein(180, ResidueFlags.TEMPLATE, seed=3)
+
+        def _pred_with_dgram(t_prot, dgram):
+            comp = {"binder": binder, "target_T": t_prot}
+            pred = StructurePrediction(
+                protein_complex=comp,
+                metrics={"distogram": dgram, "iptm": jnp.asarray(0.5), "ptm": jnp.asarray(0.7), "plddt": jnp.ones(len(binder) + len(t_prot))},
+            )
+            return {"T": comp}, {"T": pred}
+
+        n_tot = len(binder) + len(target_small)
+        dgram_far = jnp.broadcast_to(far_logits, (n_tot, n_tot, n_bins))
+        dgram_near = jnp.broadcast_to(near_logits, (n_tot, n_tot, n_bins))
+
+        states_far, preds_far = _pred_with_dgram(target_small, dgram_far)
+        states_near, preds_near = _pred_with_dgram(target_small, dgram_near)
+
+        # Coldspot repulsion: ~0 loss & ~0 grad when distant (no runaway negative loss!), large positive when touching.
+        val_far, grad_far = jax.value_and_grad(
+            lambda dg: coldspot_repel_loss(states_far, {"T": StructurePrediction(states_far["T"], {**preds_far["T"].metrics, "distogram": dg})}, prediction_state="T")
+        )(dgram_far)
+        val_near = coldspot_repel_loss(states_near, preds_near, prediction_state="T")
+        self.assertGreaterEqual(float(val_far), 0.0)
+        self.assertLess(float(val_far), 1e-4)
+        self.assertLess(float(jnp.linalg.norm(grad_far)), 1e-4)
+        self.assertGreater(float(val_near), 2.0)
+
+        # Detarget non_contact_loss: ~0 loss & ~0 grad when distant; length-invariant over binder when touching.
+        nc_far, nc_grad_far = jax.value_and_grad(
+            lambda dg: non_contact_loss(states_far, {"T": StructurePrediction(states_far["T"], {**preds_far["T"].metrics, "distogram": dg})}, prediction_state="T")
+        )(dgram_far)
+        nc_near_small = non_contact_loss(states_near, preds_near, prediction_state="T")
+        n_large = len(binder) + len(target_large)
+        dgram_large = jnp.broadcast_to(far_logits, (n_large, n_large, n_bins))
+        # Make first 10 target residues touch all binder residues in both small (20) and large (180) receptors.
+        dgram_small_patch = dgram_far.at[:16, 16:26, :].set(near_logits)
+        dgram_large_patch = dgram_large.at[:16, 16:26, :].set(near_logits)
+        s_sp, p_sp = _pred_with_dgram(target_small, dgram_small_patch)
+        s_lp, p_lp = _pred_with_dgram(target_large, dgram_large_patch)
+        self.assertGreaterEqual(float(nc_far), 0.0)
+        self.assertLess(float(nc_far), 1e-4)
+        self.assertLess(float(jnp.linalg.norm(nc_grad_far)), 1e-4)
+        self.assertGreater(float(nc_near_small), 2.0)
+        self.assertAlmostEqual(
+            float(non_contact_loss(s_sp, p_sp, prediction_state="T")),
+            float(non_contact_loss(s_lp, p_lp, prediction_state="T")),
+            places=4,
+        )
+
+        # Explicit disulfide_pair distogram loss: ~0 when pair (2,14) is in 3.0-5.5A, large when far.
+        ds_far = disulfide_pair_loss(states_far, preds_far, prediction_state="T", pairs=((2, 14),))
+        ds_near = disulfide_pair_loss(states_near, preds_near, prediction_state="T", pairs=((2, 14),))
+        self.assertGreater(float(ds_far), 3.0)
+        self.assertGreaterEqual(float(ds_near), 0.0)
+        self.assertLess(float(ds_near), 1e-4)
+
+        loaded = load_settings({"binder_disulfide_pairs": [[2, 14]]})
+        self.assertEqual(loaded["weights_disulfide_pair"], 1.0)
+        self.assertEqual(loaded["losses"]["disulfide_pair"]["params"]["pairs"], [[2, 14]])
+        self.assertEqual(resolve_binder_disulfide_pairs({"binder_disulfide_pairs": ["2-14"]}), ((2, 14),))
+
+    def test_binder_fixed_residues_and_position_omits_and_mpnn_holding(self):
+        settings = load_settings(
+            {
+                "binder_lengths": [16, 16],
+                "aa_bias": {"C": 0, "M": 0},
+                "binder_fixed_residues": {"2": "C", "14": "C"},
+                "binder_position_omits": {"1": "P"},
+                "redesign_interface": True,
+                "targets": [{"name": "TNFR1", "target_path": "tnfr1.pdb"}],
+            }
+        )
+        self.assertEqual(resolve_binder_fixed_residues(settings), {2: "C", 14: "C"})
+        self.assertEqual(resolve_binder_position_omits(settings), {1: "P"})
+        ds = build_design_settings(settings)
+        chains = prepare_binder_chains(ds, jax.random.PRNGKey(0))
+        binder = chains["binder"]
+        c_idx = AMINO_ACIDS.index("C")
+        m_idx = AMINO_ACIDS.index("M")
+        p_idx = AMINO_ACIDS.index("P")
+        seq = np.asarray(binder.sequence)
+        flags = np.asarray(binder.flags)
+
+        # Positions 2 and 14 (0-based 1 and 13): exact one-hot C and non-DESIGN.
+        for idx in (1, 13):
+            self.assertEqual(flags[idx] & int(ResidueFlags.DESIGN), 0)
+            self.assertEqual(int(np.argmax(seq[idx])), c_idx)
+            self.assertAlmostEqual(float(seq[idx, c_idx]), 1.0, places=5)
+            self.assertAlmostEqual(float(seq[idx].sum()), 1.0, places=5)
+
+        # Non-pinned positions: DESIGN set, C and M omitted; pos 1 (idx 0) additionally omits P.
+        for idx in range(16):
+            if idx in (1, 13):
+                continue
+            self.assertNotEqual(flags[idx] & int(ResidueFlags.DESIGN), 0)
+            self.assertEqual(float(seq[idx, c_idx]), OMITTED_AMINO_ACID_LOGIT)
+            self.assertEqual(float(seq[idx, m_idx]), OMITTED_AMINO_ACID_LOGIT)
+        self.assertEqual(float(seq[0, p_idx]), OMITTED_AMINO_ACID_LOGIT)
+        self.assertNotEqual(float(seq[2, p_idx]), OMITTED_AMINO_ACID_LOGIT)
+
+        # Optimizer update must leave pinned Cys positions bitwise unchanged.
+        target = _make_protein(10, ResidueFlags.TEMPLATE, seed=9)
+        opt = LogitSequenceOptimizer(iterations=2)
+        updated = opt.update_sequence({"TNFR1": {"binder": binder, "target_TNFR1": target}}, {"binder": [jnp.ones((16, 20), dtype=jnp.float32)]})
+        upd_seq = np.asarray(updated["TNFR1"]["binder"].sequence)
+        np.testing.assert_array_equal(upd_seq[1], seq[1])
+        np.testing.assert_array_equal(upd_seq[13], seq[13])
+        self.assertEqual(float(upd_seq[0, p_idx]), OMITTED_AMINO_ACID_LOGIT)
+
+        # MPNN imposed_residues must hold pinned positions even with redesign_interface=True & no weights_disulfide.
+        held = np.asarray(imposed_residues(settings, {"binder": binder, "target_TNFR1": target}, "binder", "binder", "target_TNFR1"))
+        self.assertTrue(bool(held[1]))
+        self.assertTrue(bool(held[13]))
+        self.assertEqual(int(held.sum()), 2)
+
+        # Invalid fixed residue position / AA rejected.
+        with self.assertRaises(ValueError):
+            resolve_binder_fixed_residues({"binder_fixed_residues": {"2": "X"}})
+        with self.assertRaises(ValueError):
+            bad_ds = _make_design_settings([_two_targets()[0]], {"binder_fixed_residues": {"17": "C"}})
+            prepare_binder_chains(bad_ds, jax.random.PRNGKey(0))
+
+    def test_two_phase_multitarget_detarget_stages(self):
+        targets = [
+            TargetSettings(name="TNFR1", path="tnfr1.pdb", chains="A", weight=1.0),
+            TargetSettings(name="p75NTR", path="p75ntr.pdb", chains="A", weight=1.5),
+            TargetSettings(name="TrkA", path="trka.pdb", chains="A", weight=-0.3),
+            TargetSettings(name="LTBR", path="ltbr.pdb", chains="A", weight=-0.3),
+            TargetSettings(name="DR3", path="dr3.pdb", chains="A", weight=-0.3),
+        ]
+        ds = _make_design_settings(
+            targets,
+            {
+                "screen_steps": 2,
+                "refine_steps": 1,
+                "anneal_steps": 1,
+                "harden_steps": 1,
+                "multitarget_merged_gradient_stages": ["screen", "refine", "anneal", "harden"],
+                "multitarget_detarget_stages": ["refine", "anneal", "harden"],
+            },
+        )
+        self.assertEqual(resolve_detarget_stages(ds.settings), ("refine", "anneal", "harden"))
+        self.assertFalse(stage_includes_detargets(ds, "screen"))
+        self.assertTrue(stage_includes_detargets(ds, "refine"))
+        self.assertEqual(stage_active_state_count(ds, "screen"), 2)
+        self.assertEqual(stage_active_state_count(ds, "refine"), 5)
+        self.assertEqual(merged_gradient_targets(ds, "screen"), 2)
+        self.assertEqual(merged_gradient_targets(ds, "refine"), 5)
+        self.assertEqual(target_rotation_problems(ds), [])
+
+        binder = _make_protein(8, ResidueFlags.DESIGN, seed=3)
+        states = {t.name: {"binder": binder, f"target_{t.name}": _make_protein(10, ResidueFlags.TEMPLATE, seed=i)} for i, t in enumerate(targets)}
+        losses = {f"l_{t.name}": DesignLoss(lambda s, p: jnp.asarray(0.5), abs(t.weight), frozenset({t.name})) for t in targets}
+        model = _RecordingDiffModel({t.name: jnp.ones((8, 20), dtype=jnp.float32) * 0.1 for t in targets})
+        stage_plan = build_stage_plan(ds, losses, (), model, states)
+        target_schedule = build_target_schedule(ds, states, stage_plan[0].sequence_optimizer.iterations, stage_plan[0].name)
+
+        cur_states = states
+        stage_calls: dict[str, list[str]] = {}
+        for stage in stage_plan:
+            before = len(model.calls)
+            sched = build_design_schedule(ds, states, losses, stage.sequence_optimizer.iterations, jax.random.PRNGKey(0), target_schedule, stage.name)
+            cur_states, _ = run_gradient_design_stage(cur_states, model, losses, stage.sequence_optimizer, sched, select_best_round=False)
+            stage_calls[stage.name] = [name for name, _ in model.calls[before:]]
+
+        # screen: 2 merged updates over ONLY positive targets (4 calls); refine/anneal/harden: 1 merged update over all 5 targets.
+        self.assertEqual(stage_calls["screen"], ["TNFR1", "p75NTR", "TNFR1", "p75NTR"])
+        for st in ("refine", "anneal", "harden"):
+            self.assertEqual(stage_calls[st], ["TNFR1", "p75NTR", "TrkA", "LTBR", "DR3"])
+
+        with self.assertRaises(ValueError):
+            resolve_detarget_stages({"multitarget_detarget_stages": ["invalid_stage"]})
+
+    def _synthetic_complex_with_sidechains(self, binder_len=16, target_len=24, x_shift=0.0, with_sidechains=True):
+        import numpy as np
+        from bindcraft.protein import ATOM_INDEX, AMINO_ACIDS, Protein, ResidueFlags
+
+        def make_chain(length, seq_chars, flags_val, origin, step_axis, include_sc):
+            atoms = np.zeros((length, 37, 3), dtype=np.float32)
+            atom_mask = np.zeros((length, 37), dtype=bool)
+            for i in range(length):
+                base = np.asarray(origin, dtype=np.float32) + float(i) * np.asarray(step_axis, dtype=np.float32)
+                atoms[i, ATOM_INDEX["N"]] = base + np.array([-1.2, 0.2, 0.0], dtype=np.float32)
+                atoms[i, ATOM_INDEX["CA"]] = base
+                atoms[i, ATOM_INDEX["C"]] = base + np.array([1.2, -0.2, 0.2], dtype=np.float32)
+                atoms[i, ATOM_INDEX["O"]] = base + np.array([1.8, -1.1, 0.3], dtype=np.float32)
+                atoms[i, ATOM_INDEX["CB"]] = base + np.array([0.0, 1.4, -0.5], dtype=np.float32)
+                for name in ("N", "CA", "C", "O", "CB"):
+                    atom_mask[i, ATOM_INDEX[name]] = True
+                if include_sc:
+                    atoms[i, ATOM_INDEX["CG"]] = base + np.array([0.3, 2.5, -1.2], dtype=np.float32)
+                    atoms[i, ATOM_INDEX["CD1"]] = base + np.array([0.9, 3.6, -1.7], dtype=np.float32)
+                    atoms[i, ATOM_INDEX["OE1"]] = base + np.array([-0.4, 3.2, -2.0], dtype=np.float32)
+                    for name in ("CG", "CD1", "OE1"):
+                        atom_mask[i, ATOM_INDEX[name]] = True
+            seq = np.zeros((length, 20), dtype=np.float32)
+            for i, ch in enumerate(seq_chars):
+                seq[i, AMINO_ACIDS.index(ch)] = 1.0
+            flags = np.full((length,), int(flags_val), dtype=np.uint8)
+            return Protein(
+                sequence=jnp.asarray(seq),
+                atoms=jnp.asarray(atoms),
+                atom_mask=jnp.asarray(atom_mask),
+                residue_index=jnp.arange(1, length + 1, dtype=jnp.int32),
+                flags=jnp.asarray(flags),
+            )
+
+        binder_chars = ["A"] * binder_len
+        binder_chars[1] = "C"
+        binder_chars[13] = "C"
+        binder = make_chain(binder_len, binder_chars, ResidueFlags.DESIGN, [x_shift, 0.0, 0.0], [3.8, 0.0, 0.0], False)
+        flags_b = binder.flags.at[1].set(0).at[13].set(0)
+        binder = binder.replace(flags=flags_b)
+        target_chars = [("D" if i % 2 == 0 else "R") for i in range(target_len)]
+        target = make_chain(
+            target_len,
+            target_chars,
+            ResidueFlags.TEMPLATE,
+            [x_shift, 5.5, -2.0],
+            [3.8, 0.1, 0.0],
+            with_sidechains,
+        )
+        return binder, target
+
+    def test_ligandmpnn_single_and_tied_candidates_preserve_fixed_and_omits(self):
+        from types import SimpleNamespace
+        from bindcraft.campaign_output import reprediction_facts
+        from bindcraft.ligandmpnn import LigandMPNNSequenceModel
+        from bindcraft.protein import AMINO_ACIDS
+
+        binder_a, target_a = self._synthetic_complex_with_sidechains(x_shift=0.0, with_sidechains=True)
+        binder_b, target_b = self._synthetic_complex_with_sidechains(x_shift=2.0, with_sidechains=True)
+        states = {
+            "TNFR1": {"binder": binder_a, "target_TNFR1": target_a},
+            "p75NTR": {"binder": binder_b, "target_p75NTR": target_b},
+        }
+        model = LigandMPNNSequenceModel(
+            temperature=0.35,
+            key=jax.random.PRNGKey(7),
+            omitted_amino_acids="CM",
+            position_omits={1: "P"},
+        )
+        try:
+            single = model.predict_candidates({"TNFR1": states["TNFR1"]}, candidate_count=4)
+            self.assertEqual(len(single), 4)
+            tied = model.predict_tied_candidates(states, candidate_count=4)
+            self.assertEqual(len(tied), 4)
+            for cand in tied:
+                seq_t = "".join(AMINO_ACIDS[int(i)] for i in cand["TNFR1"].protein_complex["binder"].sequence.argmax(-1))
+                seq_p = "".join(AMINO_ACIDS[int(i)] for i in cand["p75NTR"].protein_complex["binder"].sequence.argmax(-1))
+                self.assertEqual(seq_t, seq_p)
+                self.assertEqual(seq_t[1], "C")
+                self.assertEqual(seq_t[13], "C")
+                self.assertNotEqual(seq_t[0], "P")
+                designed_chars = [ch for idx, ch in enumerate(seq_t) if idx not in (1, 13)]
+                self.assertNotIn("C", designed_chars)
+                self.assertNotIn("M", designed_chars)
+                self.assertTrue(float(cand["TNFR1"].metrics["score"]) >= 0.0)
+                self.assertTrue(0.0 <= float(cand["TNFR1"].metrics["seqid"]) <= 1.0)
+            dummy_val = SimpleNamespace(num_recycle=3)
+            facts = reprediction_facts(model, dummy_val)
+            self.assertEqual(facts["mpnn_variant"], "ligand")
+            self.assertEqual(facts["mpnn_model"], "ligandmpnn_v_32_010_25")
+        finally:
+            model.close()
+
+    def test_ligandmpnn_uses_receptor_sidechain_context(self):
+        import numpy as np
+        from bindcraft.ligandmpnn import LigandMPNNSequenceModel
+
+        binder_sc, target_sc = self._synthetic_complex_with_sidechains(with_sidechains=True)
+        binder_bb, target_bb = self._synthetic_complex_with_sidechains(with_sidechains=False)
+        model = LigandMPNNSequenceModel(temperature=0.2, key=jax.random.PRNGKey(11), omitted_amino_acids="CM")
+        try:
+            model.key = jax.random.PRNGKey(11)
+            model.predict_candidates({"TNFR1": {"binder": binder_sc, "target_TNFR1": target_sc}}, candidate_count=1)
+            lp_with_sc = model._last_log_probs.copy()
+            model.key = jax.random.PRNGKey(11)
+            model.predict_candidates({"TNFR1": {"binder": binder_bb, "target_TNFR1": target_bb}}, candidate_count=1)
+            lp_without_sc = model._last_log_probs.copy()
+            diff = float(np.max(np.abs(lp_with_sc - lp_without_sc)))
+            self.assertGreater(diff, 1e-3)
+        finally:
+            model.close()
+
+    def test_ligandmpnn_preflight_and_campaign_factory(self):
+        import os
+        from bindcraft.campaign import campaign_redesign_model
+        from bindcraft.ligandmpnn import LigandMPNNSequenceModel
+        from bindcraft.preflight import campaign_redesign_checkpoint, checkpoint_problems
+        from bindcraft.settings import load_settings, select_design_and_validation_models
+
+        settings = load_settings(
+            {
+                "targets": [{"name": "TNFR1", "target_path": "dummy.pdb", "chains": "A"}],
+                "binder_lengths": [16, 16],
+                "mpnn_variant": "ligand",
+                "binder_position_omits": {"1": "P"},
+            }
+        )
+        ckpt = campaign_redesign_checkpoint(settings, mpnn_weights=None)
+        self.assertTrue(ckpt and ckpt.endswith("ligandmpnn_v_32_010_25.pt") and os.path.isfile(ckpt))
+        selected = select_design_and_validation_models(
+            settings,
+            tuple(f"model_{i}_multimer_v3" for i in range(1, 6)),
+            ("model_1_ptm", "model_2_ptm"),
+        )
+        problems = checkpoint_problems(settings, selected, af2_weights=None, mpnn_weights=None)
+        self.assertFalse(any("LigandMPNN" in p or "ProteinMPNN" in p for p in problems))
+
+        bad_settings = {**settings, "ligandmpnn_checkpoint": "/nonexistent/missing_ligandmpnn.pt"}
+        bad_problems = checkpoint_problems(bad_settings, selected, af2_weights=None, mpnn_weights=None)
+        self.assertTrue(any("no LigandMPNN checkpoint" in p for p in bad_problems))
+
+        ds = build_design_settings(settings)
+        redesign_model = campaign_redesign_model(settings, ds, mpnn_weights=None, multi_chain_binders=(), length_bucket_size=24, target_pad_length=0)
+        try:
+            self.assertIsInstance(redesign_model, LigandMPNNSequenceModel)
+            self.assertEqual(redesign_model.position_omits, {1: "P"})
+        finally:
+            redesign_model.close()
+
+    def test_selfcheck_no_shadowed_api_names(self):
+        from bindcraft.selfcheck import shadowed_api_names
+
+        self.assertEqual(shadowed_api_names(), ())
 
 
 if __name__ == "__main__":

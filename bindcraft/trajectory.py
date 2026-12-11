@@ -16,7 +16,7 @@ from bindcraft.loss import DesignLoss, binder_alone_design_losses, compiled_weig
 from bindcraft.sequence_optimization import SequenceAnnealingOptimizer, OneHotSequenceOptimizer, SequenceOptimizer, SequenceMutationSampler, SemigreedySequenceSampler, LogitSequenceOptimizer
 from bindcraft.protein import recorded_number, BINDER_ALONE, Protein, StructurePrediction, StructurePredictions, ProteinStates, is_target_chain, target_chain_name, write_structure
 from bindcraft.target_schedule import DesignSchedule, FixedTargetSchedule, MixedDesignSchedule, MultitargetSchedule, build_design_schedule, build_target_schedule, losses_for_active_states, rotating_round_predictions, stage_filter_predictions
-from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS, design_stage_rounds, merged_gradient_sequence_updates
+from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS, design_stage_rounds, detarget_state_names, merged_gradient_sequence_updates, stage_includes_detargets
 
 STAGE_NAMES = ('screen', 'refine', 'anneal', 'harden')
 
@@ -269,11 +269,15 @@ def restore_wild_type_target_operation(design_settings: BinderDesignSettings, wi
         return trajectory._replace(protein_states=restore_wild_type_targets(trajectory.protein_states, wild_type_states, design_settings.settings), design_target_states=wild_type_states)
     return StageOperation('restore the wild-type target', restore_wild_type_target)
 
-def pooled_prediction_operation(design_settings: BinderDesignSettings, design_model: ProteinPredictor, sequence_optimizer: SequenceOptimizer) -> StageOperation:
+def pooled_prediction_operation(design_settings: BinderDesignSettings, design_model: ProteinPredictor, sequence_optimizer: SequenceOptimizer, design_stage: str='harden') -> StageOperation:
+    detargets = set(detarget_state_names(design_settings))
+    skip_detargets = design_stage != 'harden' and not stage_includes_detargets(design_settings, design_stage) and design_settings.settings.get(f'max_detarget_iptm_{design_stage}') is None
     def pool_multitarget_predictions(trajectory: TrajectoryState) -> TrajectoryState:
         protein_states = transfer_binder_sequences(trajectory.design_target_states, trajectory.protein_states)
+        scored_states = {name: state for name, state in protein_states.items() if name not in detargets} if skip_detargets else protein_states
+        scored_states = scored_states or protein_states
         sequence_parameters = dict(zip(('softmax_weight', 'one_hot_weight', 'temperature', 'logit_scale'), sequence_optimizer.sequence_parameters()))
-        return trajectory._replace(protein_states=protein_states, predictions=pooled_stage_predictions(design_model, protein_states, int(design_settings.settings.get('multitarget_filter_models', 1)), sequence_parameters))
+        return trajectory._replace(protein_states=protein_states, predictions=pooled_stage_predictions(design_model, scored_states, int(design_settings.settings.get('multitarget_filter_models', 1)), sequence_parameters))
     return StageOperation('pool the multitarget predictions', pool_multitarget_predictions)
 
 def beta_sheet_budget_operation(design_settings: BinderDesignSettings, design_model: DifferentiableProteinPredictor, sequence_optimizers: dict[str, SequenceOptimizer]) -> StageOperation:
@@ -329,7 +333,7 @@ def build_stage_plan(design_settings: BinderDesignSettings, losses: dict[str, De
         if name == 'harden' and settings.get('forced_targeting'):
             prepare.append(restore_wild_type_target_operation(design_settings, wild_type_states))
         if multitarget:
-            review.append(pooled_prediction_operation(design_settings, design_model, sequence_optimizers[name]))
+            review.append(pooled_prediction_operation(design_settings, design_model, sequence_optimizers[name], name))
         if name == 'screen':
             review.append(beta_sheet_budget_operation(design_settings, design_model, sequence_optimizers))
         if name == 'screen' and induced_fit_hinge:

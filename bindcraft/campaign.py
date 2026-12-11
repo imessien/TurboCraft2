@@ -18,8 +18,9 @@ from bindcraft.MPNN_stage import redesign_and_validate_binders
 from bindcraft.filters import INTERFACE_PDAE_METRICS, _filter_pass_cache, all_atom_clashes_metric, backbone_clashes_metric, binder_chain_sequences, design_sequence_report, design_stage_filters, evaluate_design_filters, residue_confidence_tracks, validates_unbound_binder
 from bindcraft.design_workers import dispatch_design_workers, running_as_design_worker
 from bindcraft.desperation import desperate_settings
+from bindcraft.ligandmpnn import LigandMPNNSequenceModel
 from bindcraft.loss import DISTOGRAM_DEPENDENT_LOSSES
-from bindcraft.model_weights import model_weights
+from bindcraft.model_weights import is_ligandmpnn_variant, model_weights, resolve_ligandmpnn_model_name
 from bindcraft.preflight import cleaned_campaign_settings, preflight_campaign
 from bindcraft.protein import BINDER_ALONE, StructurePrediction, relax_protein_complex, superposed_on_binder, write_structure
 from bindcraft.proteinmpnn import ProteinMPNNSequenceModel
@@ -646,6 +647,35 @@ def print_campaign_header(settings: dict, project_folder: str, design_settings) 
     for line in campaign_header(campaign, settings, chain_residues, {name: loss.weight for name, loss in losses.items()}, tuple(design_settings.prepared_states)):
         print(line, flush=True)
 
+def campaign_redesign_model(settings: dict, design_settings, mpnn_weights: str | None, multi_chain_binders: tuple, length_bucket_size: int, target_pad_length: int):
+    if settings.get('trajectory_only'):
+        return None
+    if is_ligandmpnn_variant(settings.get('mpnn_variant')):
+        return LigandMPNNSequenceModel(
+            model_name=resolve_ligandmpnn_model_name(settings),
+            checkpoint_path=settings.get('ligandmpnn_checkpoint'),
+            ligandmpnn_dir=settings.get('ligandmpnn_dir'),
+            python_executable=settings.get('ligandmpnn_python'),
+            omitted_amino_acids=design_settings.binder.omitted_amino_acids,
+            amino_acid_bias=design_settings.binder.amino_acid_bias,
+            position_omits=design_settings.binder.position_omits,
+            multi_chain_binders=multi_chain_binders,
+        )
+    if not mpnn_weights:
+        return None
+    return ProteinMPNNSequenceModel(
+        data_dir=mpnn_weights,
+        max_cache_size=16,
+        model_name=settings.get('mpnn_model', 'v_48_020'),
+        variant=settings.get('mpnn_variant', 'negative'),
+        omitted_amino_acids=design_settings.binder.omitted_amino_acids,
+        amino_acid_bias=design_settings.binder.amino_acid_bias,
+        position_omits=design_settings.binder.position_omits,
+        multi_chain_binders=multi_chain_binders,
+        length_bucket_size=length_bucket_size,
+        target_pad_length=target_pad_length,
+    )
+
 def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=None, mpnn_weights: str | None=None, key: jax.Array | None=None, max_trajectories: int | None=None, metadata: dict[str, str] | None=None) -> int:
     from bindcraft.af import accel
     fast_kernels = resolve_fast_kernels(settings)
@@ -671,24 +701,28 @@ def run_campaign(settings: dict, project_folder: str, af2_weights: str | None=No
         multi_chain_binders, target_pad_length = design_plan.multi_chain_binders, design_plan.target_pad_length
         alphafold_model = campaign_design_model(design_plan, selected_models.design_models, af2_weights, settings)
         refuse_predictor_without_distogram(settings, alphafold_model)
-        mpnn_model = ProteinMPNNSequenceModel(data_dir=mpnn_weights, max_cache_size=16, model_name=settings.get('mpnn_model', 'v_48_020'), variant=settings.get('mpnn_variant', 'negative'), omitted_amino_acids=design_settings.binder.omitted_amino_acids, amino_acid_bias=design_settings.binder.amino_acid_bias, multi_chain_binders=multi_chain_binders, length_bucket_size=length_bucket_size, target_pad_length=target_pad_length) if mpnn_weights and (not settings.get('trajectory_only')) else None
-        build_validation_model = lambda validation_models: AlphaFoldDesignModel(presets=validation_models, data_dir=af2_weights, max_cache_size=16, num_recycle=settings.get('validation_recycles', 3), cyclic_offset_mode=resolve_cyclic_offset_mode(settings), subbatch_size=subbatch_size, attention_backend=attention_backend, use_cueq=use_cueq, use_remat=use_remat, length_bucket_size=length_bucket_size, dropout=False, multi_chain_binders=multi_chain_binders, target_pad_length=target_pad_length, fast_kernels=fast_kernels, is_validation=True)
-        validation_model = build_validation_model(selected_models.validation_models) if mpnn_model else None
-        if mpnn_model is None and max_trajectories is None:
-            max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
-        arms = parameter_sweep_arms(settings)
-        if not arms:
-            return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata)
-        arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
-        reached = {}
-        for budget in sweep_block_budgets(arm_trajectories, int(parameter_sweep_options(settings)['block_trajectories'])):
-            for arm, overrides in arms:
-                arm_settings = {**settings, 'number_of_final_designs': arm_trajectories * int(settings.get('kept_sequences', DEFAULT_SETTINGS['kept_sequences'])), **overrides}
-                print(f"\n=== sweep arm {arm} | {overrides or 'campaign settings'} | through trajectory {budget} of {arm_trajectories} ===", flush=True)
-                reached[arm] = run_campaign_arm(arm_settings, os.path.join(project_folder, arm), alphafold_model, validation_model, mpnn_model, key, budget, build_validation_model, autotune=False, closing=False, metadata=metadata)
-            if speaks_for_the_campaign():
-                print(f'sweep record: {write_sweep_record(project_folder, design_settings, arms)}', flush=True)
-        return sum(reached.values())
+        mpnn_model = campaign_redesign_model(settings, design_settings, mpnn_weights, multi_chain_binders, length_bucket_size, target_pad_length)
+        try:
+            build_validation_model = lambda validation_models: AlphaFoldDesignModel(presets=validation_models, data_dir=af2_weights, max_cache_size=16, num_recycle=settings.get('validation_recycles', 3), cyclic_offset_mode=resolve_cyclic_offset_mode(settings), subbatch_size=subbatch_size, attention_backend=attention_backend, use_cueq=use_cueq, use_remat=use_remat, length_bucket_size=length_bucket_size, dropout=False, multi_chain_binders=multi_chain_binders, target_pad_length=target_pad_length, fast_kernels=fast_kernels, is_validation=True)
+            validation_model = build_validation_model(selected_models.validation_models) if mpnn_model else None
+            if mpnn_model is None and max_trajectories is None:
+                max_trajectories = DEFAULT_TRAJECTORY_ONLY_BUDGET
+            arms = parameter_sweep_arms(settings)
+            if not arms:
+                return run_campaign_arm(settings, project_folder, alphafold_model, validation_model, mpnn_model, key, max_trajectories, build_validation_model, autotune=settings.get('autotune', True), metadata=metadata)
+            arm_trajectories = arm_trajectory_budget(max_trajectories, len(arms))
+            reached = {}
+            for budget in sweep_block_budgets(arm_trajectories, int(parameter_sweep_options(settings)['block_trajectories'])):
+                for arm, overrides in arms:
+                    arm_settings = {**settings, 'number_of_final_designs': arm_trajectories * int(settings.get('kept_sequences', DEFAULT_SETTINGS['kept_sequences'])), **overrides}
+                    print(f"\n=== sweep arm {arm} | {overrides or 'campaign settings'} | through trajectory {budget} of {arm_trajectories} ===", flush=True)
+                    reached[arm] = run_campaign_arm(arm_settings, os.path.join(project_folder, arm), alphafold_model, validation_model, mpnn_model, key, budget, build_validation_model, autotune=False, closing=False, metadata=metadata)
+                if speaks_for_the_campaign():
+                    print(f'sweep record: {write_sweep_record(project_folder, design_settings, arms)}', flush=True)
+            return sum(reached.values())
+        finally:
+            if mpnn_model is not None and hasattr(mpnn_model, 'close'):
+                mpnn_model.close()
 
 def launch_campaign(settings_path: str, setting_overrides: list[str] | tuple[str, ...]=(), metadata_path: str | None=None, af2_weights: str | None=None, mpnn_weights: str | None=None) -> int:
     from bindcraft.af import accel
@@ -834,18 +868,7 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
         mpnn_model = None
         validation_model = None
         if not settings.get('trajectory_only'):
-            if mpnn_weights:
-                mpnn_model = ProteinMPNNSequenceModel(
-                    data_dir=mpnn_weights,
-                    max_cache_size=16,
-                    model_name=settings.get('mpnn_model', 'v_48_020'),
-                    variant=settings.get('mpnn_variant', 'negative'),
-                    omitted_amino_acids=design_settings.binder.omitted_amino_acids,
-                    amino_acid_bias=design_settings.binder.amino_acid_bias,
-                    multi_chain_binders=design_plan.multi_chain_binders,
-                    length_bucket_size=design_plan.length_bucket_size,
-                    target_pad_length=design_plan.target_pad_length,
-                )
+            mpnn_model = campaign_redesign_model(settings, design_settings, mpnn_weights, design_plan.multi_chain_binders, design_plan.length_bucket_size, design_plan.target_pad_length)
             validation_model = AlphaFoldDesignModel(
                 presets=selected_models.validation_models,
                 data_dir=af2_weights,
@@ -949,6 +972,8 @@ def warmup_campaign(settings_path: str, setting_overrides: list[str] | tuple[str
             micro_s = time.perf_counter() - t4
             label = f'binder_len={rep_len}' if rep_len is not None else 'scaffold'
             print(f'warmup [{label}]: design_grad={t1 - t0:.1f}s design_pred={t2 - t1:.1f}s val_pred={val_s:.1f}s mpnn={mpnn_s:.1f}s micro={micro_s:.1f}s', flush=True)
+        if mpnn_model is not None and hasattr(mpnn_model, 'close'):
+            mpnn_model.close()
         print(f'warmup complete in {time.perf_counter() - t_start:.1f}s', flush=True)
         return 0
 
