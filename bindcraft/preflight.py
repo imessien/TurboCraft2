@@ -10,7 +10,7 @@ from bindcraft.loss import build_losses, induced_fit_hinge_names
 from bindcraft.protein import ResidueFlags, listed_offending_residues, partly_trimmed_residues, scaffold_edit_flags
 from bindcraft.protein_preparation import prepare_binder_chains, prepare_targets
 from bindcraft.model_weights import alphafold_parameter_file, mpnn_variant_directory
-from bindcraft.settings import DESIGN_STAGE_NAMES, DEFAULT_VALIDATION_MODEL_COUNT, BinderDesignSettings, PredictionModelSelection, build_design_settings, conflicting_campaign_features, detarget_state_names, incompatible_modality_names, is_fasta, merged_gradient_sequence_updates, named_prediction_models, select_design_and_validation_models, validates_on_multimer
+from bindcraft.settings import DESIGN_STAGE_NAMES, DEFAULT_VALIDATION_MODEL_COUNT, BinderDesignSettings, PredictionModelSelection, build_design_settings, conflicting_campaign_features, detarget_state_names, incompatible_modality_names, is_fasta, merged_gradient_sequence_updates, merged_gradient_targets, named_prediction_models, select_design_and_validation_models, validates_on_multimer
 
 CAMPAIGN_OUTPUT_NAMES = (*DESIGN_STAGES, '.campaign_state.json', 'trajectories.csv', 'candidates.csv', 'accepted.csv', 'trajectories', 'accepted')
 
@@ -100,7 +100,7 @@ def paratope_declaration_problems(design_settings: BinderDesignSettings) -> list
 
 def target_rotation_problems(design_settings: BinderDesignSettings) -> list[str]:
     target_names = [state.name for state in design_settings.prepared_states]
-    starved_stages = [f'{design_stage}_steps {stage_rounds}' for design_stage, stage_rounds in merged_gradient_sequence_updates(design_settings).items() if 0 < stage_rounds < len(target_names)]
+    starved_stages = [f'{design_stage}_steps {stage_rounds}' for design_stage, stage_rounds in merged_gradient_sequence_updates(design_settings).items() if merged_gradient_targets(design_settings, design_stage) < 2 and 0 < stage_rounds < len(target_names)]
     return [f"a design stage has fewer rounds than the {len(target_names)} targets its filter scores ({', '.join(target_names)}), so the rotation cannot reach them all: {', '.join(starved_stages)}"] if starved_stages else []
 
 def induced_fit_problems(design_settings: BinderDesignSettings) -> list[str]:

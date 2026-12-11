@@ -215,6 +215,7 @@
     "multitarget_cumulative_filter": null,
     "multitarget_filter_models": null,
     "multitarget_merged_gradient_budget": null,
+    "multitarget_merged_gradient_stages": null,
     "multitarget_merged_gradients": null,
     "multitarget_rounds_per_target": null,
     "multitarget_steps": null,

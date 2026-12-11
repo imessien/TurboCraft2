@@ -182,8 +182,9 @@ Detargeting only checks the off-targets supplied. Use `targets[].objective: "det
 | `multitarget_cumulative_filter` | true for multiple states | Use each target's best round when evaluating the stage. |
 | `multitarget_filter_models` | 1 | Models used for the final multitarget stage prediction. |
 | `multitarget_rounds_per_target` | Unset | List stages, e.g. `["screen","refine"]`, whose update budget should apply to each target. |
-| `multitarget_merged_gradients` | true | During anneal, combine gradients from the prepared targets before updating the shared sequence. |
-| `multitarget_merged_gradient_budget` | `sequence_updates` | Keep anneal sequence updates even though each costs several predictions; `model_calls` divides the updates to conserve prediction calls. |
+| `multitarget_merged_gradients` | true | Combine gradients from the prepared targets before updating the shared sequence in the stages listed by `multitarget_merged_gradient_stages`. |
+| `multitarget_merged_gradient_stages` | `["screen", "refine", "anneal"]` | Gradient stages that accumulate and merge gradients across all prepared targets before each sequence update (`screen`, `refine`, `anneal`, `harden`). |
+| `multitarget_merged_gradient_budget` | `sequence_updates` | Keep configured sequence updates in merged-gradient stages even though each costs one prediction per target; `model_calls` divides those updates to conserve prediction calls. |
 | `multitarget_tied_redesign` | true | Redesign against all targets together. False rotates candidates between target structures. |
 
 ### Conformational design

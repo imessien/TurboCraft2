@@ -15,7 +15,7 @@ from bindcraft.protein_preparation import receptor_chain_layouts, initialize_des
 from bindcraft.loss import DesignLoss, binder_alone_design_losses, compiled_weighted_design_loss, freeze_induced_fit_interface, induced_fit_hinge_names, induced_fit_reference_losses, interface_mask_residues, weighted_design_loss
 from bindcraft.sequence_optimization import SequenceAnnealingOptimizer, OneHotSequenceOptimizer, SequenceOptimizer, SequenceMutationSampler, SemigreedySequenceSampler, LogitSequenceOptimizer
 from bindcraft.protein import recorded_number, BINDER_ALONE, Protein, StructurePrediction, StructurePredictions, ProteinStates, is_target_chain, target_chain_name, write_structure
-from bindcraft.target_schedule import DesignSchedule, FixedTargetSchedule, MultitargetSchedule, build_design_schedule, build_target_schedule, losses_for_active_states, rotating_round_predictions, stage_filter_predictions
+from bindcraft.target_schedule import DesignSchedule, FixedTargetSchedule, MixedDesignSchedule, MultitargetSchedule, build_design_schedule, build_target_schedule, losses_for_active_states, rotating_round_predictions, stage_filter_predictions
 from bindcraft.settings import BinderDesignSettings, DEFAULT_SETTINGS, design_stage_rounds, merged_gradient_sequence_updates
 
 STAGE_NAMES = ('screen', 'refine', 'anneal', 'harden')
@@ -218,17 +218,23 @@ def run_gradient_design_stage(protein_states: ProteinStates, design_model: Diffe
         measured_predictions = predictions
         if select_best_round and (best_design_loss is None or design_loss < best_design_loss):
             best_design_loss, best_protein_states, best_predictions = (design_loss, protein_states, predictions)
-        if select_filtered_round is not None and select_filtered_round(protein_states, predictions):
-            best_protein_states, best_predictions = (protein_states, predictions)
         for name, chain_gradient in chain_gradients.items():
             accumulated_gradients.setdefault(name, []).append(chain_gradient)
-        if design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients):
+        active_schedule = design_schedule.design_schedules[design_schedule.active_schedule_index] if isinstance(design_schedule, MixedDesignSchedule) else design_schedule
+        ready_to_update = design_schedule.should_update_sequence(active_protein_states, predictions, accumulated_gradients)
+        merged_update = getattr(active_schedule, 'merged_target_gradients', False)
+        round_predictions = rotating_round_predictions(active_schedule, predictions) if merged_update and ready_to_update else predictions
+        if merged_update and ready_to_update:
+            measured_predictions = round_predictions
+        if select_filtered_round is not None and (ready_to_update or not merged_update) and select_filtered_round(protein_states, round_predictions):
+            best_protein_states, best_predictions = (protein_states, round_predictions)
+        if ready_to_update:
             protein_states = transfer_binder_sequences(protein_states, sequence_optimizer.update_sequence(active_protein_states, accumulated_gradients))
             accumulated_gradients = {}
             design_schedule.record_sequence_update()
             sequence_updates += 1
             if record_sequence_update is not None:
-                record_sequence_update(sequence_updates, predictions)
+                record_sequence_update(sequence_updates, round_predictions)
             if refresh_reference_predictions is not None:
                 reference_predictions = refresh_reference_predictions(protein_states, sequence_updates, sequence_optimizer) or reference_predictions
     if pending is not None:

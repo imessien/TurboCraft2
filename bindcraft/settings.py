@@ -37,7 +37,7 @@ def has_fasta_target(settings: dict) -> bool:
 LOSS_PARAMETERS = {'interface_contact_distance': ('interface_contacts', 'cutoff'), 'non_contact_distance': ('non_contact', 'cutoff'), 'termini_distance_threshold': ('termini_distance', 'threshold_distance'), 'disulfide_distance': ('disulfide', 'distance'), 'disulfide_sigma': ('disulfide', 'sigma'), 'disulfide_sequence_separation': ('disulfide', 'sequence_separation'), 'disulfide_temperature': ('disulfide', 'temperature'), 'induced_fit_delta': ('induced_fit_interface', 'interface_rmsd_target'), 'induced_fit_interface_cutoff': ('induced_fit_interface', 'cutoff'), 'induced_fit_tm_target': ('fold_switching', 'tm_target'), 'fold_switch_delta': ('fold_switching', 'rmsd_target'), 'humanization_species': ('humanization', 'species'), 'humanization_coupling_weight': ('humanization', 'coupling_weight'), 'humanization_hydro_weight': ('humanization', 'hydrophobicity_weight'), 'humanization_mhc2_weight': ('humanization', 'mhc_class_ii_weight'), 'exposed_loops_measure': ('exposed_loops', 'measure'), 'exposed_loops_distinguish_sheets': ('exposed_loops', 'distinguish_sheets')}
 DOMAIN_PARAMETERS = 'n_domains', 'min_domain_size', 'max_domain_size', 'max_domains', 'domain_rg_weight', 'domain_sep_weight', 'domain_contact_cutoff', 'domain_pae_margin', 'domain_linker_gap', 'domain_linker_sharpness', 'domain_linker_helix_weight'
 DESIGN_STAGE_NAMES = 'screen', 'refine', 'anneal', 'harden', 'mutate', 'final'
-CAMPAIGN_SETTING_NAMES = frozenset({'aa_bias', 'archive_trajectories', 'attention_backend', 'auto_multi_gpu', 'autotune', 'autotune_loss_weights', 'betasheet_reopt_extra_anneal_steps', 'betasheet_reopt_extra_refine_steps', 'betasheet_reopt_recycles', 'betasheet_reopt_trigger', 'binder_chain', 'binder_lengths', 'binder_name', 'binder_scaffold', 'binder_shapes', 'campaign_name', 'campaign_seed', 'compile_next_length', 'copies', 'crop_fasta_sequence', 'cyclic_offset_mode', 'cyclize_peptide', 'design_dropout', 'design_models', 'design_recycles', 'design_workers', 'desperation', 'desperation_trajectories', 'detarget_check_interval', 'domain_linker_fix_cut', 'enough_passing_sequences', 'fast_kernels', 'filters', 'forced_targeting', 'forced_targeting_shell', 'gpu_ids', 'hard_target', 'hash_design_names', 'idr_crop_count', 'induced_fit_monomer_adaptive', 'induced_fit_monomer_chunk', 'induced_fit_monomer_plddt', 'induced_fit_monomer_steps', 'induced_fit_mpnn_designed_share', 'induced_fit_mpnn_shell', 'induced_fit_mpnn_threshold', 'induced_fit_steps', 'kept_sequences', 'length_bucket_size', 'losses', 'max_binder_chain_breaks_final', 'max_binder_free_cysteines_final', 'max_coldspot_contact_final', 'max_cyclic_closure_distance_final', 'max_detarget_interface_residues_final', 'max_detarget_iptm', 'max_detarget_rounds', 'max_exposed_loop_fraction_final', 'max_helix_fraction_final', 'max_induced_fit_tm_final', 'max_interdomain_contact_final', 'max_mhc_anchor_score_final', 'max_off_epitope_contact_final', 'max_off_paratope_contact_final', 'max_oligomer_symmetry_rmsd_final', 'max_protease_site_score_final', 'max_scaffold_framework_rmsd_final', 'max_surface_hydrophobicity_final', 'max_termini_distance_final', 'max_terminus_exposure_final', 'max_trajectories', 'max_workers_per_gpu', 'min_binder_disulfides_final', 'min_domain_separation_ratio_final', 'min_epitope_residues_contacted_final', 'min_framework_packing_final', 'min_hotspot_contact_final', 'min_induced_fit_interface_rmsd_final', 'min_induced_fit_rmsd_final', 'min_interface_buried_area_final', 'min_receptor_chains_contacted_final', 'min_scaffold_sequence_retained_final', 'min_target_crop_length_final', 'min_target_plddt_final', 'min_termini_away_cosine_final', 'mpnn_fix_linker', 'mpnn_model', 'mpnn_variant', 'multitarget_best_round', 'multitarget_cumulative_filter', 'multitarget_filter_models', 'multitarget_merged_gradient_budget', 'multitarget_merged_gradients', 'multitarget_rounds_per_target', 'multitarget_steps', 'multitarget_swap_patience', 'multitarget_swap_threshold', 'multitarget_tied_redesign', 'multitarget_warmup_patience', 'mutate_gate_draws', 'mutate_positions', 'number_of_final_designs', 'oligomer_tie', 'parameter_sweep', 'project_folder', 'redesign_interface', 'relax_accepted_designs', 'relax_learning_rate', 'relax_min_sep', 'relax_overlap_tol', 'relax_restraint_backbone', 'relax_restraint_sidechain', 'relax_steps', 'relax_weight_bond', 'relax_weight_clash', 'resume', 'save_binder_monomers', 'save_design_animations', 'save_design_frames', 'save_design_trajectory', 'save_design_sequences', 'save_failed_refolds', 'save_failed_trajectories', 'save_loss_plots', 'sequence_candidates', 'sparse_output', 'subbatch_size', 'target_chain', 'targets', 'trajectory_only', 'use_cueq', 'use_remat', 'validation_crop_flank', 'validation_model', 'validation_models', 'validation_recycles', 'worker_launch_stagger', 'workers_per_gpu'})
+CAMPAIGN_SETTING_NAMES = frozenset({'aa_bias', 'archive_trajectories', 'attention_backend', 'auto_multi_gpu', 'autotune', 'autotune_loss_weights', 'betasheet_reopt_extra_anneal_steps', 'betasheet_reopt_extra_refine_steps', 'betasheet_reopt_recycles', 'betasheet_reopt_trigger', 'binder_chain', 'binder_lengths', 'binder_name', 'binder_scaffold', 'binder_shapes', 'campaign_name', 'campaign_seed', 'compile_next_length', 'copies', 'crop_fasta_sequence', 'cyclic_offset_mode', 'cyclize_peptide', 'design_dropout', 'design_models', 'design_recycles', 'design_workers', 'desperation', 'desperation_trajectories', 'detarget_check_interval', 'domain_linker_fix_cut', 'enough_passing_sequences', 'fast_kernels', 'filters', 'forced_targeting', 'forced_targeting_shell', 'gpu_ids', 'hard_target', 'hash_design_names', 'idr_crop_count', 'induced_fit_monomer_adaptive', 'induced_fit_monomer_chunk', 'induced_fit_monomer_plddt', 'induced_fit_monomer_steps', 'induced_fit_mpnn_designed_share', 'induced_fit_mpnn_shell', 'induced_fit_mpnn_threshold', 'induced_fit_steps', 'kept_sequences', 'length_bucket_size', 'losses', 'max_binder_chain_breaks_final', 'max_binder_free_cysteines_final', 'max_coldspot_contact_final', 'max_cyclic_closure_distance_final', 'max_detarget_interface_residues_final', 'max_detarget_iptm', 'max_detarget_rounds', 'max_exposed_loop_fraction_final', 'max_helix_fraction_final', 'max_induced_fit_tm_final', 'max_interdomain_contact_final', 'max_mhc_anchor_score_final', 'max_off_epitope_contact_final', 'max_off_paratope_contact_final', 'max_oligomer_symmetry_rmsd_final', 'max_protease_site_score_final', 'max_scaffold_framework_rmsd_final', 'max_surface_hydrophobicity_final', 'max_termini_distance_final', 'max_terminus_exposure_final', 'max_trajectories', 'max_workers_per_gpu', 'min_binder_disulfides_final', 'min_domain_separation_ratio_final', 'min_epitope_residues_contacted_final', 'min_framework_packing_final', 'min_hotspot_contact_final', 'min_induced_fit_interface_rmsd_final', 'min_induced_fit_rmsd_final', 'min_interface_buried_area_final', 'min_receptor_chains_contacted_final', 'min_scaffold_sequence_retained_final', 'min_target_crop_length_final', 'min_target_plddt_final', 'min_termini_away_cosine_final', 'mpnn_fix_linker', 'mpnn_model', 'mpnn_variant', 'multitarget_best_round', 'multitarget_cumulative_filter', 'multitarget_filter_models', 'multitarget_merged_gradient_budget', 'multitarget_merged_gradient_stages', 'multitarget_merged_gradients', 'multitarget_rounds_per_target', 'multitarget_steps', 'multitarget_swap_patience', 'multitarget_swap_threshold', 'multitarget_tied_redesign', 'multitarget_warmup_patience', 'mutate_gate_draws', 'mutate_positions', 'number_of_final_designs', 'oligomer_tie', 'parameter_sweep', 'project_folder', 'redesign_interface', 'relax_accepted_designs', 'relax_learning_rate', 'relax_min_sep', 'relax_overlap_tol', 'relax_restraint_backbone', 'relax_restraint_sidechain', 'relax_steps', 'relax_weight_bond', 'relax_weight_clash', 'resume', 'save_binder_monomers', 'save_design_animations', 'save_design_frames', 'save_design_trajectory', 'save_design_sequences', 'save_failed_refolds', 'save_failed_trajectories', 'save_loss_plots', 'sequence_candidates', 'sparse_output', 'subbatch_size', 'target_chain', 'targets', 'trajectory_only', 'use_cueq', 'use_remat', 'validation_crop_flank', 'validation_model', 'validation_models', 'validation_recycles', 'worker_launch_stagger', 'workers_per_gpu'})
 FINAL_CONFIDENCE_FILTERS = {'min_monomer_plddt_final': 'Unbound_Binder_pLDDT', 'min_ptm_final': 'pTM', 'min_iptm_final': 'i_pTM', 'max_ipae_final': 'i_pAE'}
 TARGET_SETTING_NAMES = frozenset({'name', 'target_path', 'chains', 'hotspots', 'coldspots', 'weight', 'objective'})
 METRIC_ENTRY_NAMES = frozenset({'params', 'prediction_state'})
@@ -656,6 +656,8 @@ def validation_model_pool(settings: dict, multimer_pool: tuple[str, ...], monome
 
 DESIGN_STAGE_DEFAULT_ROUNDS = {'screen': 50, 'refine': 25, 'anneal': 45, 'harden': 5, 'mutate': 15}
 MERGED_GRADIENT_STAGE = 'anneal'
+MERGED_GRADIENT_STAGES = ('screen', 'refine', 'anneal')
+_VALID_MERGED_GRADIENT_STAGES = frozenset({'screen', 'refine', 'anneal', 'harden'})
 
 def rounds_per_binding_target(settings: dict) -> int:
     return 2 if len([target for target in settings.get('targets', []) if target.get('objective', 'target') != 'detarget']) > 1 else 1
@@ -696,6 +698,7 @@ class BinderDesignSettings:
         self.prepared_states = self.prepared_states or tuple(PreparedTargetState(target.name, target.name, target.path, target_objective(target), target.weight, target_chain_name(self.target_chain_prefix, target.name), target.chains, target.hotspots, target.coldspots, 0, resolve_crop_length_bounds(self.settings) if is_fasta(target.path) else None) for target in self.targets)
 
 def build_design_settings(settings: dict) -> BinderDesignSettings:
+    resolve_merged_gradient_stages(settings)
     prepared_states = resolve_prepared_states(settings)
     for state in prepared_states:
         if state.path is None:
@@ -713,19 +716,44 @@ def target_state_names(design_settings: BinderDesignSettings) -> tuple[str, ...]
 def detarget_state_names(design_settings: BinderDesignSettings) -> tuple[str, ...]:
     return tuple(state.name for state in design_settings.prepared_states if state.objective == 'detarget')
 
+def resolve_merged_gradient_stages(settings: dict) -> tuple[str, ...]:
+    configured = settings.get('multitarget_merged_gradient_stages')
+    if configured is None:
+        return MERGED_GRADIENT_STAGES
+    if isinstance(configured, str):
+        stages = tuple(dict.fromkeys(stage.strip() for stage in configured.split(',') if stage.strip()))
+    elif isinstance(configured, (list, tuple, set, frozenset)):
+        stages = tuple(dict.fromkeys(stage.strip() if isinstance(stage, str) else str(stage) for stage in configured))
+    else:
+        raise ValueError(f'multitarget_merged_gradient_stages must be a stage name or list of stage names; got {type(configured).__name__}')
+    invalid = [stage for stage in stages if stage not in _VALID_MERGED_GRADIENT_STAGES]
+    if invalid:
+        raise ValueError(f'multitarget_merged_gradient_stages contains unknown stage(s): {", ".join(invalid)}')
+    return stages
+
+def merged_gradient_stages(design_settings: BinderDesignSettings) -> tuple[str, ...]:
+    stages = resolve_merged_gradient_stages(design_settings.settings)
+    enabled = design_settings.settings.get('multitarget_merged_gradients', True)
+    if len(design_settings.prepared_states) < 2 or (enabled is not None and not enabled):
+        return ()
+    return stages
+
 def merged_gradient_targets(design_settings: BinderDesignSettings, design_stage: str=MERGED_GRADIENT_STAGE) -> int:
     prepared_state_count = len(design_settings.prepared_states)
-    return prepared_state_count if design_stage == MERGED_GRADIENT_STAGE and prepared_state_count > 1 and design_settings.settings.get('multitarget_merged_gradients', True) else 1
+    return prepared_state_count if prepared_state_count > 1 and design_stage in merged_gradient_stages(design_settings) else 1
 
 def merged_gradient_sequence_updates(design_settings: BinderDesignSettings) -> dict[str, int]:
     stage_rounds = gradient_stage_rounds(design_settings.settings)
     rotating_stages = design_settings.settings.get('multitarget_rounds_per_target') or ()
     if len(design_settings.prepared_states) > 1:
         stage_rounds = {design_stage: rounds * len(design_settings.prepared_states) if design_stage in rotating_stages else rounds for design_stage, rounds in stage_rounds.items()}
-    rounds_per_sequence_update = merged_gradient_targets(design_settings) if design_settings.settings.get('multitarget_merged_gradient_budget', 'sequence_updates') == 'model_calls' else 1
-    if rounds_per_sequence_update < 2:
+    if design_settings.settings.get('multitarget_merged_gradient_budget', 'sequence_updates') != 'model_calls':
         return stage_rounds
-    return {design_stage: max(1, rounds // rounds_per_sequence_update) if rounds and design_stage == MERGED_GRADIENT_STAGE else rounds for design_stage, rounds in stage_rounds.items()}
+    out: dict[str, int] = {}
+    for design_stage, rounds in stage_rounds.items():
+        per_update = merged_gradient_targets(design_settings, design_stage)
+        out[design_stage] = max(1, rounds // per_update) if rounds and per_update > 1 else rounds
+    return out
 
 def parse_setting_overrides(assignments) -> dict:
     overrides: dict = {}

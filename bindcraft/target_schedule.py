@@ -165,6 +165,10 @@ class MultitargetSchedule(IterationLimitedDesignSchedule):
         self.target_entries = [(name, targets[name], objective) for name, _, objective in self.target_entries]
         self.stage_peak_predictions, self.latest_stage_predictions, self.targets_in_accumulated_gradient = ({}, {}, set())
         self.merged_target_gradients = merged_target_gradients
+        self.iterations_on_target = 0
+        self.rounds_since_detarget_check = 0
+        self.detarget_position = 0
+        self.rotated_target_index = self.active_target_index = next(iter(self._rotated_and_detargeted_indices()[0]), 0)
         self.target_transition = self._select_target_transition()
         return super().restart_for_stage(iterations, targets)
 
@@ -242,7 +246,7 @@ class MultitargetSchedule(IterationLimitedDesignSchedule):
             self.record_stage_peak(predictions)
             interface_confidence = float(predictions[target_name].metrics['iptm'])
             #only an off-target is decided on contact, and only its own rounds pay for measuring it
-            interface_residues = float(interface_residues_metric(protein_states, predictions, target_name, target=self._target_chain_name(target_name))) if objective == 'detarget' else 0.0
+            interface_residues = float(interface_residues_metric(protein_states, predictions, target_name, target=self._target_chain_name(target_name))) if objective == 'detarget' and self.target_transition is OBJECTIVE_GATED else 0.0
             self._count_round_towards_detarget_visit(objective)
             if self.target_transition.reached(self, objective, interface_confidence, interface_residues):
                 self.iterations_on_target = 0
